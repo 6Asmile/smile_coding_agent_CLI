@@ -2,7 +2,7 @@
 
 from coding_agent.delegation import ExplorerDelegator
 from coding_agent.errors import SubagentExecutionError
-from coding_agent.tool_executor import execute_tool
+from coding_agent.tool_executor import execute_tool_with_hooks
 
 
 def main() -> None:
@@ -21,11 +21,13 @@ def main() -> None:
         runner=expected_failure_runner,
     )
 
-    result, is_error = execute_tool(
+    result, is_error = execute_tool_with_hooks(
+        tool_call_id="expected-failure-1",
         tool_name="delegate_to_explorer",
         tool_input={
-            "task": "请调查 hello 函数的定义。"
+            "task": "请调查 hello 函数的定义。",
         },
+        agent_round=1,
         subagent_callback=delegator.delegate,
     )
 
@@ -41,11 +43,13 @@ def main() -> None:
     print("[PASS] 失败的委派仍然消耗一次预算")
 
     # 第一次失败已经消耗了唯一一次委派额度。
-    second_result, second_is_error = execute_tool(
+    second_result, second_is_error = execute_tool_with_hooks(
+        tool_call_id="expected-failure-2",
         tool_name="delegate_to_explorer",
         tool_input={
-            "task": "请再次调查同一个问题。"
+            "task": "请再次调查同一个问题。",
         },
+        agent_round=2,
         subagent_callback=delegator.delegate,
     )
 
@@ -68,11 +72,13 @@ def main() -> None:
     )
 
     try:
-        execute_tool(
+        execute_tool_with_hooks(
+            tool_call_id="programming-bug",
             tool_name="delegate_to_explorer",
             tool_input={
-                "task": "触发模拟程序缺陷。"
+                "task": "触发模拟程序缺陷。",
             },
+            agent_round=1,
             subagent_callback=bug_delegator.delegate,
         )
     except AssertionError as error:

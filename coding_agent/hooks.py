@@ -1,8 +1,72 @@
 """Coding Agent 工具执行 Hooks。"""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from enum import StrEnum
+from typing import Any
+
+# 防止单次用户任务异常巨大，直接占满模型上下文。
+MAX_USER_PROMPT_CHARS = 20_000
+
+
+class HookEvent(StrEnum):
+    """Coding Agent 当前支持的生命周期事件。"""
+
+    # 用户提交任务之后、进入模型循环之前触发。
+    USER_PROMPT_SUBMIT = "UserPromptSubmit"
+
+    # 工具 Handler 真正执行之前触发。
+    PRE_TOOL_USE = "PreToolUse"
+
+    # 工具正常返回结果之后触发。
+    POST_TOOL_USE = "PostToolUse"
+
+    # 工具执行发生未预期异常时触发。
+    TOOL_ERROR = "ToolError"
+
+    # Agent 准备返回最终答案时触发。
+    STOP = "Stop"
+
+
+@dataclass(frozen=True, slots=True)
+class HookResult:
+    """一次 Hook 链执行后的控制结果。"""
+
+    # True 表示当前生命周期动作不能继续。
+    blocked: bool = False
+
+    # blocked=True 时必须说明原因，供日志和模型理解。
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UserPromptContext:
+    """用户任务进入 Agent 运行时的上下文。"""
+
+    prompt: str
+    agent_name: str = "main-agent"
+
+
+@dataclass(frozen=True, slots=True)
+class StopContext:
+    """Agent 准备返回最终答案时的上下文。"""
+
+    final_text: str
+    agent_round: int
+
+    # True 表示工具预算已经耗尽，
+    # 当前答案来自不可继续调用工具的强制总结轮。
+    forced: bool = False
+
+    agent_name: str = "main-agent"
+
+
+# 不同事件携带的参数不同：
+# PreToolUse 接收 ToolCallContext，
+# PostToolUse 还会接收 ToolCallOutcome，
+# ToolError 还会接收 Exception 和 elapsed_ms。
+HookHandler = Callable[..., HookResult | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,29 +90,81 @@ class ToolCallOutcome:
     elapsed_ms: int
 
 
-class ToolHook(Protocol):
-    """工具执行 Hook 必须实现的接口。"""
+class HookRegistry:
+    """保存并按注册顺序触发生命周期 Hooks。"""
 
-    def before_tool(
-        self,
-        context: ToolCallContext,
-    ) -> None:
-        """工具进入权限检查和执行流程之前触发。"""
+    def __init__(self) -> None:
+        # 每一种事件都对应一个有序 Handler 列表。
+        self._handlers: dict[
+            HookEvent,
+            list[HookHandler],
+        ] = {event: [] for event in HookEvent}
 
-    def after_tool(
+    def register(
         self,
-        context: ToolCallContext,
-        outcome: ToolCallOutcome,
+        event: HookEvent,
+        handler: HookHandler,
     ) -> None:
-        """工具正常返回结果之后触发。"""
+        """为指定生命周期事件注册一个 Handler。"""
 
-    def on_tool_error(
+        self._handlers[event].append(handler)
+
+    def trigger(
         self,
-        context: ToolCallContext,
-        error: Exception,
-        elapsed_ms: int,
-    ) -> None:
-        """工具抛出未预期异常时触发。"""
+        event: HookEvent,
+        *args: Any,
+        **kwargs: Any,
+    ) -> HookResult:
+        """
+        按注册顺序执行指定事件的全部 Handler。
+
+        任意 Handler 返回 blocked=True 后立即停止后续处理，
+        避免被拒绝的操作继续进入其他控制逻辑或真实 Handler。
+        """
+
+        for handler in self._handlers[event]:
+            result = handler(*args, **kwargs)
+
+            # 审计等观察型 Hook 可以不返回控制结果。
+            if result is None:
+                continue
+
+            if not isinstance(result, HookResult):
+                raise TypeError("Hook Handler 必须返回 HookResult 或 None")
+
+            if result.blocked:
+                return result
+
+        # 没有 Hook 阻止当前事件。
+        return HookResult()
+
+
+class UserPromptValidationHook:
+    """校验进入 Agent 的用户任务。"""
+
+    def on_user_prompt_submit(
+        self,
+        context: UserPromptContext,
+    ) -> HookResult | None:
+        """拒绝空任务或异常巨大的任务。"""
+
+        normalized_prompt = context.prompt.strip()
+
+        if not normalized_prompt:
+            return HookResult(
+                blocked=True,
+                reason="用户任务不能为空",
+            )
+
+        if len(normalized_prompt) > MAX_USER_PROMPT_CHARS:
+            return HookResult(
+                blocked=True,
+                reason=(
+                    f"用户任务超过最大长度：{len(normalized_prompt)} > {MAX_USER_PROMPT_CHARS}"
+                ),
+            )
+
+        return None
 
 
 def truncate_text(
@@ -73,9 +189,7 @@ def summarize_tool_input(
     不记录 write_file 的完整 content，
     避免把源代码、密钥或用户数据直接写入审计日志。
     """
-    
-    
-    
+
     summary: dict[str, Any] = {
         "argument_keys": sorted(tool_input),
     }
@@ -101,12 +215,33 @@ def summarize_tool_input(
     if isinstance(content, str):
         # 只记录内容长度，不记录真实正文。
         summary["content_chars"] = len(content)
-    
+
     return summary
 
 
 class ConsoleAuditHook:
     """把工具生命周期输出为结构化 JSON 日志。"""
+
+    def on_user_prompt_submit(
+        self,
+        context: UserPromptContext,
+    ) -> None:
+        """记录用户任务进入 Agent 的事件。"""
+
+        event = {
+            "event": "user_prompt_submitted",
+            "agent_name": context.agent_name,
+            # 只记录长度，不记录完整用户任务。
+            "prompt_chars": len(context.prompt),
+        }
+
+        print(
+            "[Hook] "
+            + json.dumps(
+                event,
+                ensure_ascii=False,
+            )
+        )
 
     def before_tool(
         self,
@@ -179,3 +314,64 @@ class ConsoleAuditHook:
                 ensure_ascii=False,
             )
         )
+
+    def on_stop(
+        self,
+        context: StopContext,
+    ) -> None:
+        """记录 Agent 准备结束的事件。"""
+
+        event = {
+            "event": "agent_stopping",
+            "agent_name": context.agent_name,
+            "agent_round": context.agent_round,
+            "forced": context.forced,
+            # 不重复输出完整答案，只记录字符数。
+            "final_text_chars": len(context.final_text),
+        }
+
+        print(
+            "[Hook] "
+            + json.dumps(
+                event,
+                ensure_ascii=False,
+            )
+        )
+
+
+def create_default_hook_registry() -> HookRegistry:
+    """创建默认生命周期 Hook Registry。"""
+
+    registry = HookRegistry()
+    console_audit_hook = ConsoleAuditHook()
+    user_prompt_validation_hook = UserPromptValidationHook()
+
+    # 先记录任务进入事件，再执行输入校验。
+    registry.register(
+        HookEvent.USER_PROMPT_SUBMIT,
+        console_audit_hook.on_user_prompt_submit,
+    )
+    registry.register(
+        HookEvent.USER_PROMPT_SUBMIT,
+        user_prompt_validation_hook.on_user_prompt_submit,
+    )
+
+    registry.register(
+        HookEvent.PRE_TOOL_USE,
+        console_audit_hook.before_tool,
+    )
+    registry.register(
+        HookEvent.POST_TOOL_USE,
+        console_audit_hook.after_tool,
+    )
+    registry.register(
+        HookEvent.TOOL_ERROR,
+        console_audit_hook.on_tool_error,
+    )
+
+    registry.register(
+        HookEvent.STOP,
+        console_audit_hook.on_stop,
+    )
+
+    return registry

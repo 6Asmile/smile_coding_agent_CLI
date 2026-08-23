@@ -39,7 +39,7 @@ EXPLORER_TOOLS = [
 ]
 
 # 子 Agent 的工作应该足够小，不能无限调查。
-MAX_EXPLORER_ROUNDS = 6
+MAX_EXPLORER_ROUNDS = 8
 
 
 EXPLORER_SYSTEM_PROMPT = """

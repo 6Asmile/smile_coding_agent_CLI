@@ -12,17 +12,29 @@ from coding_agent.context_window import (
     group_message_history,
 )
 from coding_agent.delegation import ExplorerDelegator
+from coding_agent.hooks import (
+    HookEvent,
+    HookRegistry,
+    HookResult,
+    StopContext,
+    UserPromptContext,
+)
 from coding_agent.model_client import create_model_client
-from coding_agent.planning import PlanStore
+from coding_agent.planning import (
+    PlanReminderTracker,
+    PlanStore,
+)
 from coding_agent.tool_executor import (
+    create_tool_hook_registry,
     execute_tool_with_hooks,
     request_user_approval,
 )
 from coding_agent.tool_schemas import TOOLS
 
 # 防止模型不断调用工具，导致无限循环和 API 费用失控。
-MAX_AGENT_ROUNDS = 8
-
+MAX_TOOL_ENABLED_ROUNDS = 15
+# 强制总结轮最多生成的 Token 数。
+FINALIZATION_MAX_TOKENS = 1024
 
 SYSTEM_PROMPT = """
 你是一个严谨的 Coding Agent。
@@ -68,23 +80,183 @@ SYSTEM_PROMPT = """
 30. 不得为了显得全面而重复运行已经通过且与修改无关的命令。
 """.strip()
 
+FINALIZATION_INSTRUCTION = """
+工具调用轮次已经耗尽。现在进入强制总结阶段。
+
+当前阶段不再提供任何工具，你只能根据已有对话和工具结果返回文本答案。
+
+必须遵守以下要求：
+
+1. 只总结已经真实完成的操作。
+2. 只引用上下文中已经存在的测试、Ruff、文件读取或工具执行结果。
+3. 不得声称未执行的验证已经通过。
+4. 如果任务没有完全完成，必须明确列出未完成内容。
+5. 如果某个工具调用失败，必须如实说明失败原因。
+6. 不得请求继续调用工具。
+7. 最终回答应包含：
+   - 已完成内容；
+   - 已有验证证据；
+   - 未完成或无法确认的内容；
+   - 建议的下一步。
+
+请直接给出简洁、准确的中文总结。
+""".strip()
+
+def enforce_user_prompt_hooks(
+    *,
+    user_query: str,
+    hook_registry: HookRegistry,
+) -> None:
+    """触发 UserPromptSubmit，并拒绝非法任务。"""
+
+    result = hook_registry.trigger(
+        HookEvent.USER_PROMPT_SUBMIT,
+        UserPromptContext(
+            prompt=user_query,
+            agent_name="main-agent",
+        ),
+    )
+
+    if result.blocked:
+        raise ValueError(f"用户任务被 UserPromptSubmit Hook 拒绝：{result.reason}")
 
 
+def evaluate_stop_hooks(
+    *,
+    final_text: str,
+    agent_round: int,
+    hook_registry: HookRegistry,
+forced: bool = False,
+) -> HookResult:
+    """判断 Agent 当前是否允许结束。"""
+
+    return hook_registry.trigger(
+        HookEvent.STOP,
+        StopContext(
+            final_text=final_text,
+            agent_round=agent_round,
+            forced=forced,
+            agent_name="main-agent",
+        ),
+    )
+
+def extract_text_answer(
+    response_content: list[Any],
+) -> str:
+    """从模型响应块中提取非空文本答案。"""
+
+    text_parts = [
+        block.text
+        for block in response_content
+        if (
+            getattr(block, "type", None) == "text"
+            and isinstance(
+                getattr(block, "text", None),
+                str,
+            )
+        )
+    ]
+
+    return "\n".join(text_parts).strip()
+
+def generate_finalization_answer(
+    *,
+    client: Any,
+    model_id: str,
+    messages: list[dict[str, Any]],
+    hook_registry: HookRegistry,
+) -> str:
+    """
+    在工具轮次耗尽后生成不可再调用工具的最终总结。
+
+    该调用故意不传 tools，从能力层保证模型不能继续执行动作。
+    """
+
+    finalization_messages = [
+        *messages,
+        {
+            "role": "user",
+            "content": FINALIZATION_INSTRUCTION,
+        },
+    ]
+
+    print(
+        "\n===== Finalization Round "
+        "（工具已禁用） ====="
+    )
+
+    response = client.messages.create(
+        model=model_id,
+        max_tokens=FINALIZATION_MAX_TOKENS,
+        system=SYSTEM_PROMPT,
+        messages=finalization_messages,
+        # 最终总结阶段不需要额外 Thinking。
+        thinking={"type": "disabled"},
+    )
+
+    final_answer = extract_text_answer(
+        response.content,
+    )
+
+    if not final_answer:
+        raise RuntimeError(
+            "模型在 Finalization Round "
+            "中没有返回文本答案"
+        )
+
+    stop_result = evaluate_stop_hooks(
+        final_text=final_answer,
+        agent_round=MAX_TOOL_ENABLED_ROUNDS + 1,
+        hook_registry=hook_registry,
+        forced=True,
+    )
+
+    if stop_result.blocked:
+        # 硬预算已经耗尽，不能继续开放工具或无限追加轮次。
+        # 这里只记录 Stop Hook 的拒绝原因，仍返回强制总结。
+        print(
+            "Stop Hook 希望继续执行，"
+            "但工具轮次已经耗尽，将强制结束："
+            f"{stop_result.reason}"
+        )
+
+    return final_answer
 
 
-def run_agent(user_query: str) -> str:
+def run_agent(
+    user_query: str,
+    *,
+    hook_registry: HookRegistry | None = None,
+) -> str:
     """运行模型—工具—观察结果—继续推理的核心循环。"""
+
+    active_hook_registry = (
+        hook_registry
+        if hook_registry is not None
+        else create_tool_hook_registry(
+            approval_callback=request_user_approval,
+        )
+    )
+
+    # 在创建模型客户端之前校验用户任务，
+    # 避免无效输入仍然初始化模型调用环境。
+    enforce_user_prompt_hooks(
+        user_query=user_query,
+        hook_registry=active_hook_registry,
+    )
 
     settings = get_settings()
     client = create_model_client()
 
     # 每次根任务拥有独立计划，禁止跨任务共享可变全局状态。
     plan_store = PlanStore()
-
+    # 计划提醒计数也必须属于当前根任务，
+    # 防止上一个任务的轮次污染下一个任务。
+    plan_reminder_tracker = PlanReminderTracker()
     # 每个根任务拥有独立的委派预算。
     # 不能定义成全局变量，否则上一个任务会耗尽下一个任务的额度。
     explorer_delegator = ExplorerDelegator()
-    
+
     # messages 是 Agent 的短期上下文。
     messages: list[dict[str, Any]] = [
         {
@@ -93,11 +265,9 @@ def run_agent(user_query: str) -> str:
         }
     ]
 
-    for round_number in range(1, MAX_AGENT_ROUNDS + 1):
+    for round_number in range(1, MAX_TOOL_ENABLED_ROUNDS + 1):
         print(f"\n===== Agent 第 {round_number} 轮 =====")
-        message_groups = group_message_history(
-            messages
-        )
+        message_groups = group_message_history(messages)
         context_stats = collect_context_stats(
             messages=messages,
             system_prompt=SYSTEM_PROMPT,
@@ -145,18 +315,48 @@ def run_agent(user_query: str) -> str:
 
         # 没有工具调用，说明模型已经完成任务。
         if not tool_use_blocks:
-            final_text_parts = [
-                block.text for block in response.content if block.type == "text"
-            ]
-            final_answer = "\n".join(final_text_parts).strip()
-
+            final_answer = extract_text_answer(
+                response.content,
+            )
             if not final_answer:
                 raise RuntimeError("模型结束任务，但没有返回文本答案")
+
+            stop_result = evaluate_stop_hooks(
+                final_text=final_answer,
+                agent_round=round_number,
+                hook_registry=active_hook_registry,
+            )
+
+            if stop_result.blocked:
+                continuation_message = (
+                    "Stop Hook 拒绝当前结束请求："
+                    f"{stop_result.reason}\n"
+                    "请继续完成必要步骤；"
+                    "完成后再给出最终答案。"
+                )
+
+                print(continuation_message)
+
+                # 当前 assistant 文本已经加入 messages，
+                # 这里追加 user 消息要求模型继续。
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": continuation_message,
+                    }
+                )
+
+                continue
 
             return final_answer
 
         tool_results: list[dict[str, Any]] = []
 
+        # 一轮可能包含多个并行工具调用，
+        # 只要其中一次成功执行 update_plan，
+        # 就认为本轮已经更新计划。
+        plan_updated_this_round = False
+        
         for tool_use in tool_use_blocks:
             result, is_error = execute_tool_with_hooks(
                 tool_call_id=tool_use.id,
@@ -169,8 +369,12 @@ def run_agent(user_query: str) -> str:
                 # 工具执行器本身不依赖 subagents 模块。
                 subagent_callback=explorer_delegator.delegate,
                 agent_name="main-agent",
+                hook_registry=active_hook_registry,
             )
 
+            if tool_use.name == "update_plan" and not is_error:
+                plan_updated_this_round = True
+            
             print(f"工具执行结果：\n{result}")
             tool_results.append(
                 {
@@ -181,6 +385,22 @@ def run_agent(user_query: str) -> str:
                 }
             )
 
+        plan_reminder = plan_reminder_tracker.observe_tool_round(
+            plan_updated=plan_updated_this_round,
+        )
+
+        if plan_reminder is not None:
+            print("\n[Plan Reminder] 模型连续多个工具轮次没有更新计划")
+
+            # 提醒和本轮 tool_result 放在同一个 user 消息中，
+            # 保持 assistant/tool_use 与 user/tool_result 的原子关系。
+            tool_results.append(
+                {
+                    "type": "text",
+                    "text": plan_reminder,
+                }
+            )
+        
         # Anthropic 协议要求工具结果以 user 消息返回。
         messages.append(
             {
@@ -189,7 +409,12 @@ def run_agent(user_query: str) -> str:
             }
         )
 
-    raise RuntimeError(f"Agent 超过最大执行轮数：{MAX_AGENT_ROUNDS}")
+    return generate_finalization_answer(
+        client=client,
+        model_id=settings.model_id,
+        messages=messages,
+        hook_registry=active_hook_registry,
+    )
 
 
 def read_multiline_query() -> str:

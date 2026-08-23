@@ -11,6 +11,80 @@ MAX_PLAN_ITEMS = 8
 # 单个计划项的最大字符数。
 MAX_PLAN_ITEM_CHARS = 200
 
+# 连续多少个工具调用轮次没有成功更新计划时，
+# 向模型注入一次计划提醒。
+PLAN_REMINDER_TOOL_ROUNDS = 3
+
+
+PLAN_REMINDER_TEXT = """
+<plan-reminder>
+你已经连续 3 个工具调用轮次没有更新任务计划。
+
+如果当前是包含多个步骤的复杂任务，请：
+1. 检查原计划是否仍然正确；
+2. 使用 update_plan 更新已完成、进行中和待处理任务；
+3. 再继续执行后续操作。
+
+如果当前只是简单任务，可以忽略本提醒并直接完成。
+</plan-reminder>
+""".strip()
+
+
+class PlanReminderTracker:
+    """
+    记录模型连续多少个工具调用轮次没有更新计划。
+
+    注意这里统计的是“工具调用轮次”，不是单个工具数量。
+    同一轮即使并行调用三个工具，也只计算一个轮次。
+    """
+
+    def __init__(
+        self,
+        reminder_interval: int = PLAN_REMINDER_TOOL_ROUNDS,
+    ) -> None:
+        if reminder_interval < 1:
+            raise ValueError("计划提醒间隔必须大于等于 1")
+
+        self._reminder_interval = reminder_interval
+        self._rounds_since_plan_update = 0
+
+    @property
+    def rounds_since_plan_update(self) -> int:
+        """返回距离上一次成功更新计划经过的工具轮次数。"""
+
+        return self._rounds_since_plan_update
+
+    def observe_tool_round(
+        self,
+        *,
+        plan_updated: bool,
+    ) -> str | None:
+        """
+        观察一个已经完成的工具调用轮次。
+
+        返回 None：
+            当前不需要提醒。
+
+        返回字符串：
+            应把提醒作为文本块追加到本轮工具结果中。
+        """
+
+        if plan_updated:
+            # 只有成功更新计划，才能把计数器清零。
+            self._rounds_since_plan_update = 0
+            return None
+
+        self._rounds_since_plan_update += 1
+
+        if (
+            self._rounds_since_plan_update
+            < self._reminder_interval
+        ):
+            return None
+
+        # 提醒已经产生，重新开始计算下一组连续轮次。
+        self._rounds_since_plan_update = 0
+        return PLAN_REMINDER_TEXT
 
 class PlanStatus(StrEnum):
     """计划项允许的状态。"""

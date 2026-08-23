@@ -1,9 +1,25 @@
 """Coding Agent 工具权限策略。"""
 
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
-import json
+
+from coding_agent.hooks import (
+    HookResult,
+    ToolCallContext,
+)
+
+# 工具名、工具参数、审批原因 → 用户是否批准。
+ApprovalCallback = Callable[
+    [
+        str,
+        dict[str, Any],
+        str,
+    ],
+    bool,
+]
 
 class PermissionDecision(StrEnum):
     """工具调用的三种权限判定。"""
@@ -31,7 +47,7 @@ READ_ONLY_TOOLS = {
 
 # 写操作具有副作用，当前阶段必须由用户批准。
 WRITE_TOOLS = {
-"edit_file",
+    "edit_file",
     "write_file",
 }
 # 命令工具会启动子进程、执行项目代码并消耗系统资源。
@@ -45,6 +61,7 @@ SAFE_INTERNAL_TOOLS = {
     "delegate_to_explorer",
 }
 
+
 def evaluate_tool_call(
     tool_name: str,
     tool_input: dict[str, Any],
@@ -56,8 +73,7 @@ def evaluate_tool_call(
     路径、文件类型和内容大小仍由工具实现负责校验。
     """
 
-    if (tool_name in READ_ONLY_TOOLS
-        or tool_name in SAFE_INTERNAL_TOOLS):
+    if tool_name in READ_ONLY_TOOLS or tool_name in SAFE_INTERNAL_TOOLS:
         return PermissionResult(
             decision=PermissionDecision.ALLOW,
             reason="该工具没有高风险外部副作用",
@@ -77,14 +93,9 @@ def evaluate_tool_call(
         )
 
         if isinstance(raw_arguments, list):
-            arguments = [
-                str(argument)
-                for argument in raw_arguments
-            ]
+            arguments = [str(argument) for argument in raw_arguments]
         else:
-            arguments = [
-                "<arguments 不是列表>"
-            ]
+            arguments = ["<arguments 不是列表>"]
 
         command_preview = json.dumps(
             [program, *arguments],
@@ -93,10 +104,7 @@ def evaluate_tool_call(
 
         return PermissionResult(
             decision=PermissionDecision.ASK,
-            reason=(
-                "该操作将启动受限子进程："
-                f"{command_preview}"
-            ),
+            reason=(f"该操作将启动受限子进程：{command_preview}"),
         )
 
     if tool_name in WRITE_TOOLS:
@@ -113,3 +121,67 @@ def evaluate_tool_call(
         decision=PermissionDecision.DENY,
         reason=f"工具未注册权限规则：{tool_name}",
     )
+
+
+class PermissionHook:
+    """在 PreToolUse 阶段执行工具权限策略。"""
+
+    def __init__(
+        self,
+        approval_callback: ApprovalCallback | None,
+    ) -> None:
+        # 审批回调属于一次 Agent 运行时依赖，
+        # 不应该由权限策略模块直接读取控制台。
+        self._approval_callback = approval_callback
+
+    def before_tool(
+        self,
+        context: ToolCallContext,
+    ) -> HookResult | None:
+        """检查权限，必要时请求审批或阻止工具执行。"""
+
+        permission = evaluate_tool_call(
+            tool_name=context.tool_name,
+            tool_input=context.tool_input,
+        )
+
+        if permission.decision == PermissionDecision.ALLOW:
+            # 返回 None 表示不阻止后续 Hook 和真实 Handler。
+            return None
+
+        if permission.decision == PermissionDecision.DENY:
+            return HookResult(
+                blocked=True,
+                reason=(
+                    "工具调用被权限策略拒绝："
+                    f"{permission.reason}"
+                ),
+            )
+
+        # 运行到这里时，权限判定只能是 ASK。
+        if self._approval_callback is None:
+            return HookResult(
+                blocked=True,
+                reason=(
+                    "工具调用需要人工审批："
+                    f"{permission.reason}"
+                ),
+            )
+
+        approved = self._approval_callback(
+            context.tool_name,
+            context.tool_input,
+            permission.reason,
+        )
+
+        if not approved:
+            return HookResult(
+                blocked=True,
+                reason=(
+                    "用户拒绝执行工具："
+                    f"{context.tool_name}"
+                ),
+            )
+
+        # 用户批准后继续执行真实 Handler。
+        return None
