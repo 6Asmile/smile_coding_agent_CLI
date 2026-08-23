@@ -13,6 +13,8 @@ class ToolCallContext:
     tool_name: str
     tool_input: dict[str, Any]
     agent_round: int
+    # 标识工具调用来自主 Agent 还是子 Agent。
+    agent_name: str = "main-agent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,9 +117,8 @@ class ConsoleAuditHook:
             "tool_call_id": context.tool_call_id,
             "tool_name": context.tool_name,
             "agent_round": context.agent_round,
-            "arguments": summarize_tool_input(
-                context.tool_input
-            ),
+            "agent_name": context.agent_name,
+            "arguments": summarize_tool_input(context.tool_input),
         }
 
         print(
@@ -138,9 +139,9 @@ class ConsoleAuditHook:
             "tool_call_id": context.tool_call_id,
             "tool_name": context.tool_name,
             "agent_round": context.agent_round,
+            "agent_name": context.agent_name,
             "is_error": outcome.is_error,
             "elapsed_ms": outcome.elapsed_ms,
-
             # 只记录结果长度，不重复记录完整工具结果。
             "result_chars": len(outcome.result),
         }
@@ -164,9 +165,9 @@ class ConsoleAuditHook:
             "tool_call_id": context.tool_call_id,
             "tool_name": context.tool_name,
             "agent_round": context.agent_round,
+            "agent_name": context.agent_name,
             "elapsed_ms": elapsed_ms,
             "error_type": type(error).__name__,
-
             # 错误消息也需要限制长度。
             "error_message": truncate_text(str(error)),
         }
