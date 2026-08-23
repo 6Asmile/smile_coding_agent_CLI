@@ -1,0 +1,56 @@
+[project]
+name = "coding-agent"
+version = "0.1.0"
+description = "从零实现一个可验证、可扩展并逐步生产化的 Coding Agent Harness"
+requires-python = ">=3.12"
+
+# 程序运行时真正需要的依赖。
+dependencies = [
+    # 调用兼容 Anthropic 协议的大模型。
+    # 后续可以连接 DeepSeek 的 Anthropic 兼容接口。
+    "anthropic>=0.25.0",
+
+    # 从 .env 文件读取 API Key、模型名称等本地配置。
+    "python-dotenv>=1.0.0",
+
+    # 后续实现权限规则、Skill 和配置文件时使用 YAML。
+    "pyyaml>=6.0",
+]
+
+
+# 当前项目路径包含中文。Python 3.12 在部分 Windows 区域设置下会用
+# CP936 读取 editable 安装的 .pth，因此这里采用根目录包布局，避免路径误解码。
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+
+[tool.hatch.build.targets.wheel]
+packages = ["coding_agent"]
+
+
+# 开发和测试期间使用的依赖，不属于应用核心运行依赖。
+[dependency-groups]
+dev = [
+    # Python 测试框架。
+    "pytest>=8.0",
+
+    # 后续测试 async/await 代码时使用。
+    "pytest-asyncio>=0.24",
+
+    # 代码格式和常见错误检查工具。
+    "ruff>=0.9",
+]
+
+
+# pytest 默认配置。
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+
+
+# Ruff 默认配置。
+[tool.ruff]
+line-length = 100
+target-version = "py312"
