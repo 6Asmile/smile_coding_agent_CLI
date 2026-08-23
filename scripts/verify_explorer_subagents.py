@@ -16,6 +16,7 @@ def main() -> None:
 
     expected_tool_names = {
         "list_files",
+        "glob_files",
         "read_file",
         "search_text",
     }
@@ -24,7 +25,7 @@ def main() -> None:
     assert "write_file" not in tool_names
     assert "update_plan" not in tool_names
 
-    print("[PASS] Explorer 只暴露三个只读工具")
+    print("[PASS] Explorer 只暴露四个只读工具")
 
     report = run_explorer_subagent(
         task=(

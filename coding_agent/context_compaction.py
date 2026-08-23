@@ -1,0 +1,71 @@
+"""兼容旧导入路径；新代码请使用 coding_agent.context 子模块。"""
+
+from coding_agent.context.micro import (
+    DEFAULT_KEEP_RECENT_TOOL_RESULTS,
+    DEFAULT_MICRO_RESULT_MIN_CHARS,
+    MicroCompactResult,
+    apply_micro_compact,
+    build_micro_compact_placeholder,
+    copy_messages_for_compaction,
+    count_history_tool_result_chars,
+    extract_persisted_result_path,
+    find_tool_result_positions,
+    find_unseen_tool_result_positions,
+)
+from coding_agent.context.snip import (
+    DEFAULT_SNIP_HEAD_MESSAGES,
+    DEFAULT_SNIP_MAX_MESSAGES,
+    SnipCompactResult,
+    apply_snip_compact,
+    find_head_group_end,
+    find_tail_group_start,
+)
+from coding_agent.context.storage import (
+    UNSAFE_FILENAME_CHARS,
+    persist_tool_result,
+    sanitize_tool_call_id,
+    write_transcript,
+)
+from coding_agent.context.tool_budget import (
+    DEFAULT_LARGE_RESULT_CHARS,
+    DEFAULT_RESULT_PREVIEW_CHARS,
+    DEFAULT_TOOL_RESULT_BATCH_CHARS,
+    PERSISTED_RESULT_MARKER,
+    ToolResultBudgetResult,
+    apply_tool_result_budget,
+    build_persisted_result_text,
+    count_tool_result_chars,
+    get_tool_result_content,
+)
+
+__all__ = [
+    "DEFAULT_KEEP_RECENT_TOOL_RESULTS",
+    "DEFAULT_LARGE_RESULT_CHARS",
+    "DEFAULT_MICRO_RESULT_MIN_CHARS",
+    "DEFAULT_RESULT_PREVIEW_CHARS",
+    "DEFAULT_SNIP_HEAD_MESSAGES",
+    "DEFAULT_SNIP_MAX_MESSAGES",
+    "DEFAULT_TOOL_RESULT_BATCH_CHARS",
+    "PERSISTED_RESULT_MARKER",
+    "UNSAFE_FILENAME_CHARS",
+    "MicroCompactResult",
+    "SnipCompactResult",
+    "ToolResultBudgetResult",
+    "apply_micro_compact",
+    "apply_snip_compact",
+    "apply_tool_result_budget",
+    "build_micro_compact_placeholder",
+    "build_persisted_result_text",
+    "copy_messages_for_compaction",
+    "count_history_tool_result_chars",
+    "count_tool_result_chars",
+    "extract_persisted_result_path",
+    "find_head_group_end",
+    "find_tail_group_start",
+    "find_tool_result_positions",
+    "find_unseen_tool_result_positions",
+    "get_tool_result_content",
+    "persist_tool_result",
+    "sanitize_tool_call_id",
+    "write_transcript",
+]

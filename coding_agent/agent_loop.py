@@ -3,13 +3,24 @@
 import json
 from typing import Any
 
+from anthropic import APIStatusError
+
 from coding_agent.config import get_settings
-from coding_agent.context_metrics import (
+from coding_agent.context.metrics import (
     collect_context_stats,
     format_context_stats,
 )
-from coding_agent.context_window import (
+from coding_agent.context.pipeline import (
+    apply_context_pipeline,
+)
+from coding_agent.context.protocol import (
     group_message_history,
+)
+from coding_agent.context.recovery import (
+    is_context_limit_error,
+)
+from coding_agent.context.tool_budget import (
+    apply_tool_result_budget,
 )
 from coding_agent.delegation import ExplorerDelegator
 from coding_agent.hooks import (
@@ -19,7 +30,10 @@ from coding_agent.hooks import (
     StopContext,
     UserPromptContext,
 )
-from coding_agent.model_client import create_model_client
+from coding_agent.model_client import (
+    create_model_client,
+    create_summary_generator,
+)
 from coding_agent.planning import (
     PlanReminderTracker,
     PlanStore,
@@ -36,6 +50,8 @@ from coding_agent.tool_schemas import TOOLS
 MAX_TOOL_ENABLED_ROUNDS = 15
 # 强制总结轮最多生成的 Token 数。
 FINALIZATION_MAX_TOKENS = 1024
+
+TOOL_ENABLED_MAX_TOKENS = 1024
 
 BASE_SYSTEM_PROMPT = """
 你是一个严谨的 Coding Agent。
@@ -243,6 +259,25 @@ def generate_finalization_answer(
 
     return final_answer
 
+def request_tool_enabled_response(
+    *,
+    client: Any,
+    model_id: str,
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+) -> Any:
+    """调用仍然开放工具能力的主 Agent 模型。"""
+
+    return client.messages.create(
+        model=model_id,
+        max_tokens=TOOL_ENABLED_MAX_TOKENS,
+        system=system_prompt,
+        messages=messages,
+        tools=TOOLS,
+        thinking={
+            "type": "disabled",
+        },
+    )
 
 def run_agent(
     user_query: str,
@@ -278,6 +313,13 @@ def run_agent(
     settings = get_settings()
     client = create_model_client()
 
+    # 主 Agent 与摘要节点复用模型客户端，
+    # 但摘要节点不会注册任何工具。
+    summary_generator = create_summary_generator(
+        client=client,
+        model_id=settings.model_id,
+    )
+
     # 每次根任务拥有独立计划，禁止跨任务共享可变全局状态。
     plan_store = PlanStore()
     # 计划提醒计数也必须属于当前根任务，
@@ -297,7 +339,36 @@ def run_agent(
 
     for round_number in range(1, MAX_TOOL_ENABLED_ROUNDS + 1):
         print(f"\n===== Agent 第 {round_number} 轮 =====")
+        # 每次调用模型之前统一整理上下文。
+        #
+        # 当前属于 Active Compact：
+        # 在供应商返回上下文超限错误之前，
+        # 主动执行低成本压缩或语义摘要。
+        pipeline_result = apply_context_pipeline(
+            messages=messages,
+            active_request=user_query,
+            summary_generator=summary_generator,
+        )
+
+        # Pipeline 不会修改原 messages，
+        # 调用方需要显式接收新的消息列表。
+        messages = pipeline_result.messages
+
+        if pipeline_result.compacted:
+            print(
+                "[Context Pipeline] "
+                f"actions={','.join(pipeline_result.actions)} "
+                f"chars={pipeline_result.original_chars}"
+                f"→{pipeline_result.kept_chars}"
+            )
+
+            for transcript_path in pipeline_result.transcript_paths:
+                print(f"[Context Pipeline] transcript={transcript_path}")
+
+        # 统计模型实际将要收到的上下文，
+        # 而不是统计压缩前的历史。
         message_groups = group_message_history(messages)
+
         context_stats = collect_context_stats(
             messages=messages,
             system_prompt=system_prompt,
@@ -312,15 +383,53 @@ def run_agent(
             + " "
             + f"atomic_groups={len(message_groups)}"
         )
-        response = client.messages.create(
-            model=settings.model_id,
-            max_tokens=1024,
-            system=system_prompt,
-            messages=messages,
-            tools=TOOLS,
-            # 当前工具路由阶段关闭 thinking，复杂推理节点后续按需开启。
-            thinking={"type": "disabled"},
-        )
+        try:
+            response = request_tool_enabled_response(
+                client=client,
+                model_id=settings.model_id,
+                system_prompt=system_prompt,
+                messages=messages,
+            )
+        except APIStatusError as error:
+            # 只有明确的上下文超限才允许恢复。
+            # 鉴权、限流、网络和普通参数错误继续向上抛出。
+            if not is_context_limit_error(error):
+                raise
+
+            print("[Context Recovery] 模型拒绝过长上下文，开始强制摘要并重试一次")
+
+            reactive_result = apply_context_pipeline(
+                messages=messages,
+                active_request=user_query,
+                summary_generator=(summary_generator),
+                force_summary=True,
+            )
+
+            messages = reactive_result.messages
+
+            print(
+                "[Context Recovery] "
+                f"actions="
+                f"{','.join(reactive_result.actions)} "
+                f"chars="
+                f"{reactive_result.original_chars}"
+                f"→{reactive_result.kept_chars}"
+            )
+
+            for transcript_path in reactive_result.transcript_paths:
+                print(f"[Context Recovery] transcript={transcript_path}")
+
+            # 该调用故意不放进 while，
+            # 也不再捕获第二次上下文错误。
+            #
+            # 第二次失败会直接向上抛出，
+            # 从结构上保证最多重试一次。
+            response = request_tool_enabled_response(
+                client=client,
+                model_id=settings.model_id,
+                system_prompt=system_prompt,
+                messages=messages,
+            )
 
         # 工具结果必须在对应 assistant/tool_use 消息之后返回。
         messages.append(
@@ -430,6 +539,36 @@ def run_agent(
                     "type": "text",
                     "text": plan_reminder,
                 }
+            )
+
+        # 在工具结果进入 messages 前执行单轮预算。
+        # 完整内容会被写入工作区内部文件，
+        # 上下文只保留预览和恢复路径。
+        budget_result = apply_tool_result_budget(
+            blocks=tool_results,
+        )
+
+        tool_results = budget_result.blocks
+
+        if budget_result.compacted:
+            print(
+                "[Context Compact] "
+                f"大工具结果已持久化："
+                f"{len(budget_result.persisted_paths)} 个，"
+                f"tool_result_chars="
+                f"{budget_result.original_chars}"
+                f"→{budget_result.kept_chars}"
+            )
+
+            for persisted_path in budget_result.persisted_paths:
+                print(f"[Context Compact] Full output: {persisted_path}")
+
+        if budget_result.over_budget:
+            print(
+                "[Context Compact] "
+                "当前工具批次在持久化大结果后"
+                "仍然超过预算，"
+                "后续将由 micro compact 继续处理"
             )
 
         # Anthropic 协议要求工具结果以 user 消息返回。

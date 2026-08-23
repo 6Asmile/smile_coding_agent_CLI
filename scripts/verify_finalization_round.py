@@ -92,6 +92,7 @@ def verify_tools_are_disabled() -> None:
 
     answer = generate_finalization_answer(
         client=client,
+        system_prompt="test-system",
         model_id="fake-model",
         messages=[
             {
@@ -110,6 +111,8 @@ def verify_tools_are_disabled() -> None:
     assert len(client.messages.calls) == 1
 
     request = client.messages.calls[0]
+
+    assert request["system"] == "test-system"
 
     # 能力层没有提供 tools，而不是只靠 Prompt 禁止。
     assert "tools" not in request
@@ -157,6 +160,7 @@ def verify_blocked_stop_cannot_extend_budget() -> None:
 
     answer = generate_finalization_answer(
         client=client,
+        system_prompt="test-system",
         model_id="fake-model",
         messages=[],
         hook_registry=registry,

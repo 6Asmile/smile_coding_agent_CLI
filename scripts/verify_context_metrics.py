@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from coding_agent.context_metrics import (
+from coding_agent.context.metrics import (
     collect_context_stats,
     format_context_stats,
 )

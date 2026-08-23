@@ -6,11 +6,11 @@ from typing import Any
 from anthropic import APIError
 
 from coding_agent.config import get_settings
-from coding_agent.context_metrics import (
+from coding_agent.context.metrics import (
     collect_context_stats,
     format_context_stats,
 )
-from coding_agent.context_window import (
+from coding_agent.context.protocol import (
     group_message_history,
 )
 from coding_agent.errors import SubagentExecutionError

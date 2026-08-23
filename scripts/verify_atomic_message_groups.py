@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from coding_agent.context_window import (
+from coding_agent.context.protocol import (
     flatten_message_groups,
     group_message_history,
 )

@@ -2,8 +2,10 @@
 
 from typing import Any
 
-from coding_agent.context_window import (
+from coding_agent.context.protocol import (
     group_message_history,
+)
+from coding_agent.context.window import (
     select_message_window,
 )
 
