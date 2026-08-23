@@ -21,6 +21,7 @@ ApprovalCallback = Callable[
     bool,
 ]
 
+
 class PermissionDecision(StrEnum):
     """工具调用的三种权限判定。"""
 
@@ -42,6 +43,7 @@ READ_ONLY_TOOLS = {
     "glob_files",
     "list_files",
     "read_file",
+    "load_skill",
     "search_text",
 }
 
@@ -152,20 +154,14 @@ class PermissionHook:
         if permission.decision == PermissionDecision.DENY:
             return HookResult(
                 blocked=True,
-                reason=(
-                    "工具调用被权限策略拒绝："
-                    f"{permission.reason}"
-                ),
+                reason=(f"工具调用被权限策略拒绝：{permission.reason}"),
             )
 
         # 运行到这里时，权限判定只能是 ASK。
         if self._approval_callback is None:
             return HookResult(
                 blocked=True,
-                reason=(
-                    "工具调用需要人工审批："
-                    f"{permission.reason}"
-                ),
+                reason=(f"工具调用需要人工审批：{permission.reason}"),
             )
 
         approved = self._approval_callback(
@@ -177,10 +173,7 @@ class PermissionHook:
         if not approved:
             return HookResult(
                 blocked=True,
-                reason=(
-                    "用户拒绝执行工具："
-                    f"{context.tool_name}"
-                ),
+                reason=(f"用户拒绝执行工具：{context.tool_name}"),
             )
 
         # 用户批准后继续执行真实 Handler。
