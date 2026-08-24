@@ -1,10 +1,13 @@
 """连接权限、人工审批、Hooks 与真实工具实现的执行器。"""
 
+from __future__ import annotations
+
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from coding_agent.background import BackgroundManager
 from coding_agent.command_tools import (
@@ -31,6 +34,7 @@ from coding_agent.planning import PlanStore
 from coding_agent.skills import SkillLoader
 from coding_agent.tasks.errors import TaskSystemError
 from coding_agent.tasks.service import TaskService
+from coding_agent.teams.errors import TeamError
 from coding_agent.workspace_tools import (
     MAX_READ_LINES,
     edit_file,
@@ -38,8 +42,12 @@ from coding_agent.workspace_tools import (
     list_files,
     read_file,
     search_text,
+    workspace_root_scope,
     write_file,
 )
+
+if TYPE_CHECKING:
+    from coding_agent.teams.coordinator import TeamCoordinator
 
 # Explorer 调查任务 → Explorer 最终调查报告。
 SubagentCallback = Callable[[str], str]
@@ -86,6 +94,13 @@ class ToolExecutionContext:
 
     # owner 必须由 Harness 注入，不能信任模型参数。
     agent_name: str = "main-agent"
+
+    # S13 Teammate 可以绑定到任务独占的 Git Worktree。
+    # 该目录由 Harness 解析和校验，模型不能自行传入。
+    workspace_root: Path | None = None
+
+    # S13 Lead 侧团队门面。模型只能通过注册工具访问，不能直接取得 Runtime。
+    team_coordinator: TeamCoordinator | None = None
 
 
 # 所有 Handler 使用统一签名：
@@ -579,6 +594,132 @@ def _handle_delegate_to_explorer(
     return report, False
 
 
+def _require_team_coordinator(
+    context: ToolExecutionContext,
+) -> TeamCoordinator | None:
+    """取得当前根任务的 TeamCoordinator。"""
+
+    return context.team_coordinator
+
+
+def _require_lead_identity(context: ToolExecutionContext) -> tuple[str, bool] | None:
+    """Lead-only 工具不能只依靠“未暴露 Schema”这一层保护。"""
+
+    if context.agent_name not in {"main-agent", "lead"}:
+        return "该工具仅允许 Lead 调用", True
+    return None
+
+
+def _handle_spawn_teammate(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    if denied := _require_lead_identity(context):
+        return denied
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    record = coordinator.spawn_teammate(
+        name=tool_input["name"],
+        role=tool_input["role"],
+        prompt=tool_input["prompt"],
+        task_id=tool_input.get("task_id"),
+        require_plan=tool_input.get("require_plan", False),
+    )
+    return "Teammate 已启动：\n" + json.dumps(
+        record.to_dict(), ensure_ascii=False, indent=2
+    ), False
+
+
+def _handle_list_teammates(
+    _tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    if denied := _require_lead_identity(context):
+        return denied
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    return coordinator.list_teammates(), False
+
+
+def _handle_send_message(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    sender = "lead" if context.agent_name == "main-agent" else context.agent_name
+    message = coordinator.send_message(
+        sender=sender,
+        recipient=tool_input["recipient"],
+        content=tool_input["content"],
+    )
+    return f"团队消息已发送：{message.message_id}", False
+
+
+def _handle_request_teammate_plan(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    if denied := _require_lead_identity(context):
+        return denied
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    request = coordinator.protocol_manager.request_plan(
+        tool_input["name"], instruction=tool_input["instruction"]
+    )
+    return f"计划请求已发送：request_id={request.request_id}", False
+
+
+def _handle_review_teammate_plan(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    if denied := _require_lead_identity(context):
+        return denied
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    request = coordinator.protocol_manager.review_plan(
+        tool_input["request_id"],
+        approve=tool_input["approve"],
+        feedback=tool_input["feedback"],
+    )
+    return f"计划审批完成：status={request.status.value}", False
+
+
+def _handle_request_teammate_shutdown(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    if denied := _require_lead_identity(context):
+        return denied
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    request = coordinator.protocol_manager.request_shutdown(
+        tool_input["name"], reason=tool_input["reason"]
+    )
+    return f"平滑停止请求已发送：request_id={request.request_id}", False
+
+
+def _handle_create_worktree(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    if denied := _require_lead_identity(context):
+        return denied
+    coordinator = _require_team_coordinator(context)
+    if coordinator is None:
+        return "TeamCoordinator 尚未初始化", True
+    return coordinator.create_worktree(
+        name=tool_input["name"], task_id=tool_input["task_id"]
+    ), False
+
+
 TOOL_HANDLERS: dict[str, ToolHandler] = {
     "list_files": _handle_list_files,
     "glob_files": _handle_glob_files,
@@ -599,6 +740,13 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "schedule_cron": _handle_schedule_cron,
     "list_crons": _handle_list_crons,
     "cancel_cron": _handle_cancel_cron,
+    "spawn_teammate": _handle_spawn_teammate,
+    "list_teammates": _handle_list_teammates,
+    "send_message": _handle_send_message,
+    "request_teammate_plan": _handle_request_teammate_plan,
+    "review_teammate_plan": _handle_review_teammate_plan,
+    "request_teammate_shutdown": _handle_request_teammate_shutdown,
+    "create_worktree": _handle_create_worktree,
 }
 
 
@@ -614,6 +762,8 @@ def _dispatch_tool(
     cron_tool_adapter: CronToolAdapter | None = None,
     tool_call_id: str = "internal_tool_call",
     agent_name: str = "main-agent",
+    workspace_root: Path | None = None,
+    team_coordinator: TeamCoordinator | None = None,
 ) -> tuple[str, bool]:
     """调用已经通过 Hook 检查的真实工具 Handler。"""
 
@@ -631,10 +781,16 @@ def _dispatch_tool(
         cron_tool_adapter=cron_tool_adapter,
         tool_call_id=tool_call_id,
         agent_name=agent_name,
+        workspace_root=workspace_root,
+        team_coordinator=team_coordinator,
     )
 
     try:
-        return handler(tool_input, runtime_context)
+        if workspace_root is None:
+            return handler(tool_input, runtime_context)
+
+        with workspace_root_scope(workspace_root):
+            return handler(tool_input, runtime_context)
 
     except SubagentExecutionError as error:
         return (
@@ -642,6 +798,8 @@ def _dispatch_tool(
             True,
         )
     except TaskSystemError as error:
+        return str(error), True
+    except TeamError as error:
         return str(error), True
     except KeyError as error:
         return f"工具缺少必填参数：{error.args[0]}", True
@@ -664,6 +822,8 @@ def execute_tool_with_hooks(
     task_service: TaskService | None = None,
     background_manager: BackgroundManager | None = None,
     cron_tool_adapter: CronToolAdapter | None = None,
+    workspace_root: Path | None = None,
+    team_coordinator: TeamCoordinator | None = None,
 ) -> tuple[str, bool]:
     """执行工具，并在工具生命周期前后触发 Hooks。"""
 
@@ -723,6 +883,8 @@ def execute_tool_with_hooks(
             tool_call_id=tool_call_id,
             agent_name=agent_name,
             cron_tool_adapter=(cron_tool_adapter),
+            workspace_root=workspace_root,
+            team_coordinator=team_coordinator,
         )
 
     except Exception as error:

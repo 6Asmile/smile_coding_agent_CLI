@@ -1,11 +1,24 @@
 """受工作区边界保护的文件系统工具。"""
 
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 # Agent 本次只允许访问这个练习目录。
 # 模型不能看到，也不能操作整个项目仓库。
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = (PROJECT_ROOT / "workspaces" / "s01").resolve()
+
+# 主 Agent 默认使用 WORKSPACE_ROOT；每个 Teammate 可以在自己的线程上下文中
+# 临时绑定独立 Worktree。ContextVar 能同时隔离线程与 asyncio Task，避免通过
+# 修改模块级全局变量造成跨 Agent 串目录。
+_ACTIVE_WORKSPACE_ROOT: ContextVar[Path | None] = ContextVar(
+    "coding_agent_active_workspace_root",
+    default=None,
+)
 
 # 单个文本文件允许读取的最大字节数。
 MAX_FILE_BYTES = 256 * 1024
@@ -37,13 +50,37 @@ TEXT_FILE_SUFFIXES = {
 }
 
 
+def get_workspace_root() -> Path:
+    """返回当前 Agent 调用链实际使用的工作区根目录。"""
+
+    return _ACTIVE_WORKSPACE_ROOT.get() or WORKSPACE_ROOT
+
+
+@contextmanager
+def workspace_root_scope(root: Path | str) -> Iterator[Path]:
+    """在当前调用上下文临时绑定工作区，并在退出时可靠恢复。"""
+
+    normalized_root = Path(root).resolve()
+    if not normalized_root.exists():
+        raise FileNotFoundError(f"工作区不存在：{normalized_root}")
+    if not normalized_root.is_dir():
+        raise NotADirectoryError(f"工作区不是目录：{normalized_root}")
+
+    token = _ACTIVE_WORKSPACE_ROOT.set(normalized_root)
+    try:
+        yield normalized_root
+    finally:
+        _ACTIVE_WORKSPACE_ROOT.reset(token)
+
+
 def resolve_workspace_path(relative_path: str) -> Path:
     """把模型给出的相对路径解析为工作区内的绝对路径。"""
 
-    candidate = (WORKSPACE_ROOT / relative_path).resolve()
+    workspace_root = get_workspace_root()
+    candidate = (workspace_root / relative_path).resolve()
 
     # 合法路径只能是工作区本身，或者工作区的子路径。
-    if candidate != WORKSPACE_ROOT and WORKSPACE_ROOT not in candidate.parents:
+    if candidate != workspace_root and workspace_root not in candidate.parents:
         raise ValueError("禁止访问工作区以外的路径")
 
     return candidate
@@ -53,6 +90,7 @@ def list_files(path: str = ".") -> str:
     """列出指定目录中的文件，结果使用相对工作区的路径。"""
 
     target = resolve_workspace_path(path)
+    workspace_root = get_workspace_root()
 
     if not target.exists():
         raise FileNotFoundError(f"路径不存在：{path}")
@@ -63,7 +101,7 @@ def list_files(path: str = ".") -> str:
     entries: list[str] = []
 
     for entry in sorted(target.iterdir(), key=lambda item: item.name.lower()):
-        relative_path = entry.relative_to(WORKSPACE_ROOT)
+        relative_path = entry.relative_to(workspace_root)
 
         if entry.is_dir():
             entries.append(f"[目录] {relative_path.as_posix()}")
@@ -106,6 +144,7 @@ def glob_files(pattern: str, path: str = ".") -> str:
         raise ValueError("Glob 模式不能包含上级目录引用：..")
 
     target = resolve_workspace_path(path)
+    workspace_root = get_workspace_root()
 
     if not target.exists():
         raise FileNotFoundError(f"Glob 搜索路径不存在：{path}")
@@ -128,12 +167,12 @@ def glob_files(pattern: str, path: str = ".") -> str:
             resolved_candidate = candidate.resolve()
 
             if (
-                resolved_candidate != WORKSPACE_ROOT
-                and WORKSPACE_ROOT not in resolved_candidate.parents
+                resolved_candidate != workspace_root
+                and workspace_root not in resolved_candidate.parents
             ):
                 continue
 
-            relative_path = candidate.relative_to(WORKSPACE_ROOT)
+            relative_path = candidate.relative_to(workspace_root)
 
             # 不向模型暴露 .git、.idea、.env 等隐藏路径。
             if any(part.startswith(".") for part in relative_path.parts):
@@ -180,6 +219,7 @@ def read_file(
     """安全读取工作区中的一个 UTF-8 文本文件。"""
 
     target = resolve_workspace_path(path)
+    workspace_root = get_workspace_root()
 
     if not target.exists():
         raise FileNotFoundError(f"文件不存在：{path}")
@@ -218,7 +258,7 @@ def read_file(
         for line_number in range(start_line, end_line + 1)
     ]
     header = (
-        f"文件：{target.relative_to(WORKSPACE_ROOT).as_posix()}\n"
+        f"文件：{target.relative_to(workspace_root).as_posix()}\n"
         f"显示行：{start_line}-{end_line} / 共 {len(lines)} 行\n"
     )
 
@@ -237,6 +277,7 @@ def search_text(query: str, path: str = ".") -> str:
         raise ValueError("搜索内容不能超过 200 个字符")
 
     target = resolve_workspace_path(path)
+    workspace_root = get_workspace_root()
 
     if not target.exists():
         raise FileNotFoundError(f"搜索路径不存在：{path}")
@@ -255,7 +296,7 @@ def search_text(query: str, path: str = ".") -> str:
         candidate_files,
         key=lambda item: item.as_posix().lower(),
     ):
-        relative_path = candidate.relative_to(WORKSPACE_ROOT)
+        relative_path = candidate.relative_to(workspace_root)
 
         if any(part.startswith(".") for part in relative_path.parts):
             continue
@@ -297,6 +338,7 @@ def write_file(path: str, content: str) -> str:
     """在工作区中安全写入一个 UTF-8 文本文件。"""
 
     target = resolve_workspace_path(path)
+    workspace_root = get_workspace_root()
 
     if target.suffix.lower() not in TEXT_FILE_SUFFIXES:
         raise ValueError(
@@ -316,7 +358,7 @@ def write_file(path: str, content: str) -> str:
     existed_before = target.exists()
     target.write_text(content, encoding="utf-8")
 
-    relative_path = target.relative_to(WORKSPACE_ROOT).as_posix()
+    relative_path = target.relative_to(workspace_root).as_posix()
     action = "覆盖" if existed_before else "创建"
 
     return f"文件{action}成功：{relative_path}\n写入字符数：{len(content)}"
@@ -336,6 +378,7 @@ def edit_file(
     """
 
     target = resolve_workspace_path(path)
+    workspace_root = get_workspace_root()
 
     if not target.exists():
         raise FileNotFoundError(f"文件不存在：{path}")
@@ -409,7 +452,7 @@ def edit_file(
     )
 
     relative_path = target.relative_to(
-        WORKSPACE_ROOT
+        workspace_root
     ).as_posix()
 
     return (

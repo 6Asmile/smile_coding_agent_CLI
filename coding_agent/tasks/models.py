@@ -10,8 +10,9 @@ from typing import Any
 
 from coding_agent.tasks.errors import TaskValidationError
 
-TASK_SCHEMA_VERSION = 1
+TASK_SCHEMA_VERSION = 2
 TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
+WORKTREE_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$")
 MAX_TASK_SUBJECT_CHARS = 200
 MAX_TASK_DESCRIPTION_CHARS = 4000
 MAX_TASK_OWNER_CHARS = 100
@@ -101,6 +102,25 @@ def validate_owner(owner: object) -> str | None:
     return normalized
 
 
+def validate_worktree_name(worktree: object) -> str | None:
+    """验证任务绑定的 Git Worktree 名称。"""
+
+    if worktree is None:
+        return None
+    if not isinstance(worktree, str):
+        raise TaskValidationError("任务 worktree 必须是字符串或 null")
+
+    normalized = worktree.strip()
+    if not WORKTREE_NAME_PATTERN.fullmatch(normalized):
+        raise TaskValidationError(
+            "任务 worktree 只能包含字母、数字、点、下划线和连字符，"
+            "长度为 1 到 100 个字符"
+        )
+    if normalized in {".", ".."} or ".." in normalized:
+        raise TaskValidationError("任务 worktree 不能包含路径穿越片段")
+    return normalized
+
+
 def validate_timestamp(value: object, *, field_name: str) -> str:
     """校验持久化时间戳可以被解析且包含时区。"""
 
@@ -124,6 +144,7 @@ class TaskRecord:
     description: str
     status: TaskStatus
     owner: str | None
+    worktree: str | None
     blocked_by: tuple[str, ...]
     revision: int
     created_at: str
@@ -147,6 +168,7 @@ class TaskRecord:
             description=validate_description(description),
             status=TaskStatus.PENDING,
             owner=None,
+            worktree=None,
             blocked_by=(),
             revision=1,
             created_at=now,
@@ -160,7 +182,7 @@ class TaskRecord:
         if not isinstance(payload, dict):
             raise TaskValidationError("任务文件顶层必须是 JSON 对象")
 
-        expected_fields = {
+        base_fields = {
             "schema_version",
             "id",
             "subject",
@@ -172,6 +194,15 @@ class TaskRecord:
             "created_at",
             "updated_at",
         }
+        schema_version = payload.get("schema_version")
+        if schema_version == 1:
+            expected_fields = base_fields
+        elif schema_version == TASK_SCHEMA_VERSION:
+            expected_fields = {*base_fields, "worktree"}
+        else:
+            raise TaskValidationError(
+                f"不支持的任务 schema_version：{schema_version!r}"
+            )
         actual_fields = set(payload)
         missing = expected_fields - actual_fields
         unknown = actual_fields - expected_fields
@@ -182,11 +213,6 @@ class TaskRecord:
         if unknown:
             raise TaskValidationError(
                 "任务记录包含未知字段：" + ", ".join(sorted(unknown))
-            )
-
-        if payload["schema_version"] != TASK_SCHEMA_VERSION:
-            raise TaskValidationError(
-                f"不支持的任务 schema_version：{payload['schema_version']!r}"
             )
 
         raw_dependencies = payload["blockedBy"]
@@ -216,6 +242,7 @@ class TaskRecord:
             description=validate_description(payload["description"]),
             status=status,
             owner=validate_owner(payload["owner"]),
+            worktree=validate_worktree_name(payload.get("worktree")),
             blocked_by=dependencies,
             revision=revision,
             created_at=validate_timestamp(payload["created_at"], field_name="created_at"),
@@ -232,6 +259,7 @@ class TaskRecord:
             "description": self.description,
             "status": self.status.value,
             "owner": self.owner,
+            "worktree": self.worktree,
             "blockedBy": list(self.blocked_by),
             "revision": self.revision,
             "created_at": self.created_at,
@@ -243,11 +271,17 @@ class TaskRecord:
         *,
         status: TaskStatus | None = None,
         owner: str | None | object = ...,
+        worktree: str | None | object = ...,
         blocked_by: tuple[str, ...] | None = None,
     ) -> TaskRecord:
         """返回 revision 递增的新记录，不原地修改旧对象。"""
 
         next_owner = self.owner if owner is ... else validate_owner(owner)
+        next_worktree = (
+            self.worktree
+            if worktree is ...
+            else validate_worktree_name(worktree)
+        )
         next_dependencies = self.blocked_by if blocked_by is None else blocked_by
 
         return TaskRecord.from_dict(
@@ -255,6 +289,7 @@ class TaskRecord:
                 **self.to_dict(),
                 "status": (status or self.status).value,
                 "owner": next_owner,
+                "worktree": next_worktree,
                 "blockedBy": list(next_dependencies),
                 "revision": self.revision + 1,
                 "updated_at": utc_now_text(),

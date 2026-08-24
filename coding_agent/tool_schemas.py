@@ -564,3 +564,154 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+TEAM_SEND_MESSAGE_TOOL: dict[str, Any] = {
+    "name": "send_message",
+    "description": "向 Lead 或另一个已注册 Teammate 发送一条持久化团队消息。",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "recipient": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+            },
+            "content": {"type": "string", "minLength": 1, "maxLength": 20000},
+        },
+        "required": ["recipient", "content"],
+        "additionalProperties": False,
+    },
+}
+
+TEAM_SUBMIT_PLAN_TOOL: dict[str, Any] = {
+    "name": "submit_plan",
+    "description": (
+        "向 Lead 提交当前任务版本的执行计划。"
+        "计划获批前，write_file、edit_file、run_command 等副作用工具会被硬门禁拒绝。"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "plan": {"type": "string", "minLength": 1, "maxLength": 20000}
+        },
+        "required": ["plan"],
+        "additionalProperties": False,
+    },
+}
+
+TEAM_LEAD_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "spawn_teammate",
+        "description": (
+            "在用户批准后启动一个持久 Teammate。可选指定已存在的 pending task_id；"
+            "该任务会在启动线程前先被原子认领。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+                "role": {"type": "string", "minLength": 1, "maxLength": 200},
+                "prompt": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "task_id": {
+                    "type": ["string", "null"],
+                    "pattern": "^task_[0-9a-f]{8}$",
+                    "default": None,
+                },
+                "require_plan": {"type": "boolean", "default": False},
+            },
+            "required": ["name", "role", "prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_teammates",
+        "description": "列出团队成员、线程状态和当前任务。",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    TEAM_SEND_MESSAGE_TOOL,
+    {
+        "name": "request_teammate_plan",
+        "description": "要求指定 Teammate 为当前任务版本提交计划。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "instruction": {"type": "string", "minLength": 1, "maxLength": 20000},
+            },
+            "required": ["name", "instruction"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "review_teammate_plan",
+        "description": "按 request_id 批准或拒绝 Teammate 提交的计划。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "request_id": {"type": "string", "pattern": "^req_[0-9a-f]{16}$"},
+                "approve": {"type": "boolean"},
+                "feedback": {"type": "string", "minLength": 1, "maxLength": 20000},
+            },
+            "required": ["request_id", "approve", "feedback"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "request_teammate_shutdown",
+        "description": "向 Teammate 发起带 request_id 的平滑停止握手。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1, "maxLength": 20000},
+            },
+            "required": ["name", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_worktree",
+        "description": (
+            "为 pending 任务创建独立 Git Worktree 并绑定。Worktree 是工作目录隔离，"
+            "不是安全沙箱；清理只能由宿主执行。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$",
+                },
+                "task_id": {"type": "string", "pattern": "^task_[0-9a-f]{8}$"},
+            },
+            "required": ["name", "task_id"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+# 主 Agent 使用完整工具集合；Teammate 仍由下面的白名单重新构造，
+# 不会继承 spawn、Worktree 或审批等 Lead-only 能力。
+TOOLS.extend(TEAM_LEAD_TOOLS)
+
+
+_TEAMMATE_BASE_TOOL_NAMES = frozenset(
+    {
+        "list_files",
+        "glob_files",
+        "read_file",
+        "search_text",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "list_tasks",
+        "get_task",
+        "complete_task",
+    }
+)
+
+TEAMMATE_TOOLS: list[dict[str, Any]] = [
+    *(tool for tool in TOOLS if tool["name"] in _TEAMMATE_BASE_TOOL_NAMES),
+    TEAM_SEND_MESSAGE_TOOL,
+    TEAM_SUBMIT_PLAN_TOOL,
+]

@@ -11,8 +11,23 @@ from typing import Final
 
 from coding_agent.workspace_tools import (
     WORKSPACE_ROOT,
+    get_workspace_root,
     resolve_workspace_path,
 )
+
+_DEFAULT_COMMAND_WORKSPACE_ROOT = WORKSPACE_ROOT
+
+
+def get_command_workspace_root() -> Path:
+    """返回命令工作区，并兼容旧测试对本模块常量的显式注入。"""
+
+    active_root = get_workspace_root()
+    if (
+        active_root == _DEFAULT_COMMAND_WORKSPACE_ROOT
+        and WORKSPACE_ROOT != _DEFAULT_COMMAND_WORKSPACE_ROOT
+    ):
+        return Path(WORKSPACE_ROOT).resolve()
+    return active_root
 
 # 第一阶段只开放 Coding Agent 真正需要的三个程序入口。
 ALLOWED_PROGRAMS: Final[frozenset[str]] = frozenset(
@@ -414,7 +429,7 @@ def run_command(
     with TemporaryFile(mode="w+b") as output_file:
         process = subprocess.Popen(
             command,
-            cwd=WORKSPACE_ROOT,
+            cwd=get_command_workspace_root(),
             stdin=subprocess.DEVNULL,
             stdout=output_file,
             stderr=subprocess.STDOUT,

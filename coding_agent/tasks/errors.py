@@ -15,3 +15,10 @@ class TaskValidationError(TaskSystemError):
 
 class TaskRevisionConflictError(TaskSystemError):
     """保存时发现磁盘记录已被其他执行路径更新。"""
+
+class TaskStoreBusyError(TaskSystemError):
+    """任务存储事务锁在限定时间内不可用。"""
+
+
+class TaskStoreLockError(TaskSystemError):
+    """任务存储锁目录或锁文件不可用。"""

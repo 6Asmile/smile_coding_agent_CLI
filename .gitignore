@@ -71,3 +71,6 @@ artifacts/*
 .memory/
 .tasks/
 .cron/
+.mailboxes/
+.worktrees/
+.worktrees.lock

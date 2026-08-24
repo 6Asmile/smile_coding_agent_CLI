@@ -48,6 +48,7 @@ READ_ONLY_TOOLS = {
     "get_task",
     "list_tasks",
     "list_crons",
+    "list_teammates",
 }
 
 # 写操作具有副作用，当前阶段必须由用户批准。
@@ -71,6 +72,14 @@ CRON_MUTATION_TOOLS = {
     "schedule_cron",
     "cancel_cron",
 }
+
+# 创建成员或 Worktree 会启动线程、创建分支和目录，必须由当前用户在
+# Lead 工具边界明确批准。一次批准后，Teammate 只能在受限工作区内运行。
+TEAM_LIFECYCLE_TOOLS = {
+    "spawn_teammate",
+    "create_worktree",
+    "request_teammate_shutdown",
+}
 # 只修改当前 Agent 内部状态，不修改用户文件或外部系统。
 SAFE_INTERNAL_TOOLS = {
     "claim_task",
@@ -79,6 +88,10 @@ SAFE_INTERNAL_TOOLS = {
     "update_plan",
     "update_task",
     "delegate_to_explorer",
+    "send_message",
+    "request_teammate_plan",
+    "review_teammate_plan",
+    "submit_plan",
 }
 
 
@@ -125,6 +138,12 @@ def evaluate_tool_call(
         return PermissionResult(
             decision=PermissionDecision.ASK,
             reason=(f"该操作将启动受限子进程：{command_preview}"),
+        )
+
+    if tool_name in TEAM_LIFECYCLE_TOOLS:
+        return PermissionResult(
+            decision=PermissionDecision.ASK,
+            reason=f"该操作会改变 Agent Team 运行状态：{tool_name}",
         )
 
     if tool_name in CRON_MUTATION_TOOLS:
