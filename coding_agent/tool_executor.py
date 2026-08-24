@@ -26,6 +26,7 @@ from coding_agent.hooks import (
     ToolCallOutcome,
     create_default_hook_registry,
 )
+from coding_agent.mcp_runtime import MCPRuntimeError, MCPToolRegistry
 from coding_agent.permissions import (
     ApprovalCallback,
     PermissionHook,
@@ -102,6 +103,9 @@ class ToolExecutionContext:
     # S13 Lead 侧团队门面。模型只能通过注册工具访问，不能直接取得 Runtime。
     team_coordinator: TeamCoordinator | None = None
 
+    # S14 MCP 外部工具注册表；连接和工具发现由 Harness 管理。
+    mcp_registry: MCPToolRegistry | None = None
+
 
 # 所有 Handler 使用统一签名：
 # 第一个参数是模型传入的工具参数；
@@ -115,6 +119,7 @@ ToolHandler = Callable[
 
 def create_tool_hook_registry(
     approval_callback: ApprovalCallback | None,
+    mcp_registry: MCPToolRegistry | None = None,
 ) -> HookRegistry:
     """为一次工具执行创建默认 Hook Registry。"""
 
@@ -124,6 +129,11 @@ def create_tool_hook_registry(
     # PermissionHook 持有当前运行入口提供的审批回调。
     permission_hook = PermissionHook(
         approval_callback=approval_callback,
+        external_permission_resolver=(
+            mcp_registry.permission_for
+            if mcp_registry is not None
+            else None
+        ),
     )
 
     # 审计 Hook 已先注册，因此会先记录 tool_started，
@@ -720,6 +730,17 @@ def _handle_create_worktree(
     ), False
 
 
+def _handle_connect_mcp(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """连接 MCP Server；工具池将在下一轮模型请求前重新组装。"""
+
+    if context.mcp_registry is None:
+        return "MCPToolRegistry 尚未初始化", True
+    return context.mcp_registry.connect(tool_input["name"]), False
+
+
 TOOL_HANDLERS: dict[str, ToolHandler] = {
     "list_files": _handle_list_files,
     "glob_files": _handle_glob_files,
@@ -747,6 +768,7 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "review_teammate_plan": _handle_review_teammate_plan,
     "request_teammate_shutdown": _handle_request_teammate_shutdown,
     "create_worktree": _handle_create_worktree,
+    "connect_mcp": _handle_connect_mcp,
 }
 
 
@@ -764,10 +786,27 @@ def _dispatch_tool(
     agent_name: str = "main-agent",
     workspace_root: Path | None = None,
     team_coordinator: TeamCoordinator | None = None,
+    mcp_registry: MCPToolRegistry | None = None,
 ) -> tuple[str, bool]:
     """调用已经通过 Hook 检查的真实工具 Handler。"""
 
-    handler = TOOL_HANDLERS.get(tool_name)
+    try:
+        handler = TOOL_HANDLERS.get(tool_name)
+
+        if (
+            handler is None
+            and mcp_registry is not None
+            and mcp_registry.assemble_tool_pool().contains(tool_name)
+        ):
+            # MCP 工具不写入全局 TOOL_HANDLERS；它们由当前连接快照动态解析。
+            handler = (
+                lambda current_input, _context: mcp_registry.call_model_tool(
+                    tool_name,
+                    current_input,
+                )
+            )
+    except MCPRuntimeError as error:
+        return str(error), True
 
     if handler is None:
         return f"未知工具：{tool_name}", True
@@ -783,6 +822,7 @@ def _dispatch_tool(
         agent_name=agent_name,
         workspace_root=workspace_root,
         team_coordinator=team_coordinator,
+        mcp_registry=mcp_registry,
     )
 
     try:
@@ -800,6 +840,8 @@ def _dispatch_tool(
     except TaskSystemError as error:
         return str(error), True
     except TeamError as error:
+        return str(error), True
+    except MCPRuntimeError as error:
         return str(error), True
     except KeyError as error:
         return f"工具缺少必填参数：{error.args[0]}", True
@@ -824,6 +866,7 @@ def execute_tool_with_hooks(
     cron_tool_adapter: CronToolAdapter | None = None,
     workspace_root: Path | None = None,
     team_coordinator: TeamCoordinator | None = None,
+    mcp_registry: MCPToolRegistry | None = None,
 ) -> tuple[str, bool]:
     """执行工具，并在工具生命周期前后触发 Hooks。"""
 
@@ -832,6 +875,7 @@ def execute_tool_with_hooks(
         if hook_registry is not None
         else create_tool_hook_registry(
             approval_callback=approval_callback,
+            mcp_registry=mcp_registry,
         )
     )
 
@@ -885,6 +929,7 @@ def execute_tool_with_hooks(
             cron_tool_adapter=(cron_tool_adapter),
             workspace_root=workspace_root,
             team_coordinator=team_coordinator,
+            mcp_registry=mcp_registry,
         )
 
     except Exception as error:

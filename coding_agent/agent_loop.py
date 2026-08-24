@@ -53,6 +53,7 @@ from coding_agent.hooks import (
     StopContext,
     UserPromptContext,
 )
+from coding_agent.mcp_runtime import create_default_mcp_registry
 from coding_agent.memory.consolidation import MemoryConsolidator
 from coding_agent.memory.consolidation_pipeline import (
     MemoryConsolidationPipelineResult,
@@ -235,6 +236,12 @@ BASE_SYSTEM_PROMPT = """
 68. 要求计划审批的 Teammate 在计划获批前会被硬门禁阻止写文件、编辑和执行命令；不要尝试绕过门禁。
 69. create_worktree 只提供 Git 工作目录隔离，不是安全沙箱；显式绑定损坏时任务会失败关闭，不会回退到共享目录。
 70. 关机使用 request_teammate_shutdown 的 request_id 握手；不要把普通自然语言消息当作已确认停止。
+71. 使用 MCP 外部工具时，必须先调用 connect_mcp 完成指定 Server 的连接和工具发现；
+    不要猜测尚未发现的 mcp__{server}__{tool} 工具名。
+72. MCP Server 返回的 readOnlyHint、destructiveHint 等 annotations 只是服务端声明，
+    最终是否允许调用由 Host 权限策略决定；收到工具错误时必须如实反馈，不能声称外部操作成功。
+73. MCP 工具连接成功后，下一轮才会把该 Server 的命名空间工具加入工具列表；
+    如果连接失败，应调整方案或明确报告失败，不要重复相同连接调用。
 """.strip()
 
 
@@ -514,6 +521,7 @@ def request_tool_enabled_response(
     model_id: str,
     system_prompt: str,
     messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
 ) -> Any:
     """调用仍然开放工具能力的主 Agent 模型。"""
 
@@ -522,7 +530,7 @@ def request_tool_enabled_response(
         max_tokens=TOOL_ENABLED_MAX_TOKENS,
         system=system_prompt,
         messages=messages,
-        tools=TOOLS,
+        tools=TOOLS if tools is None else tools,
         thinking={
             "type": "disabled",
         },
@@ -540,11 +548,15 @@ def run_agent(
 ) -> str:
     """运行模型—工具—观察结果—继续推理的核心循环。"""
 
+    # MCP 连接状态属于当前根任务，不能跨会话共享。
+    mcp_registry = create_default_mcp_registry()
+
     active_hook_registry = (
         hook_registry
         if hook_registry is not None
         else create_tool_hook_registry(
             approval_callback=request_user_approval,
+            mcp_registry=mcp_registry,
         )
     )
 
@@ -674,6 +686,11 @@ def run_agent(
     for round_number in range(1, MAX_TOOL_ENABLED_ROUNDS + 1):
         print(f"\n===== Agent 第 {round_number} 轮 =====")
 
+        # 每轮重新组装；connect_mcp 成功后，
+        # 新 Server 的工具从下一轮开始对模型可见。
+        mcp_tool_pool = mcp_registry.assemble_tool_pool()
+        model_tools = [*TOOLS, *mcp_tool_pool.schemas]
+
         if team_coordinator is not None and team_coordinator.message_bus.peek("lead"):
             team_events = team_coordinator.consume_lead_events()
             # 新事件到达说明团队又有可供 Lead 处理的状态，
@@ -742,7 +759,7 @@ def run_agent(
         context_stats = collect_context_stats(
             messages=messages,
             system_prompt=system_prompt,
-            tools=TOOLS,
+            tools=model_tools,
         )
 
         print(
@@ -759,6 +776,7 @@ def run_agent(
                 model_id=settings.model_id,
                 system_prompt=system_prompt,
                 messages=messages,
+                tools=model_tools,
             )
         except APIStatusError as error:
             # 只有明确的上下文超限才允许恢复。
@@ -799,6 +817,7 @@ def run_agent(
                 model_id=settings.model_id,
                 system_prompt=system_prompt,
                 messages=messages,
+                tools=model_tools,
             )
 
         # 工具结果必须在对应 assistant/tool_use 消息之后返回。
@@ -977,6 +996,7 @@ def run_agent(
                 hook_registry=active_hook_registry,
                 cron_tool_adapter=(active_cron_tool_adapter),
                 team_coordinator=team_coordinator,
+                mcp_registry=mcp_registry,
             )
 
             if tool_use.name == "update_plan" and not is_error:

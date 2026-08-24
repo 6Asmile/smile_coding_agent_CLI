@@ -565,6 +565,31 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+# S14：连接外部 MCP Server 的入口工具。
+# 连接成功后，下一轮模型请求会动态看到该 Server 暴露的工具。
+MCP_CONNECT_TOOL: dict[str, Any] = {
+    "name": "connect_mcp",
+    "description": (
+        "连接一个可用的 MCP 外部工具 Server，并发现它暴露的工具。"
+        "连接成功后，下一轮模型调用会获得命名空间工具。"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "要连接的 MCP Server 名称，例如 docs 或 deploy。",
+                "minLength": 1,
+                "maxLength": 64,
+            }
+        },
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+}
+
+TOOLS.append(MCP_CONNECT_TOOL)
+
 
 TEAM_SEND_MESSAGE_TOOL: dict[str, Any] = {
     "name": "send_message",

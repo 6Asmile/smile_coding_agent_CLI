@@ -92,12 +92,19 @@ SAFE_INTERNAL_TOOLS = {
     "request_teammate_plan",
     "review_teammate_plan",
     "submit_plan",
+    # 连接 Server 只改变本次 Harness 的可用工具池，
+    # 不直接修改工作区或外部业务数据。
+    "connect_mcp",
 }
+
+ExternalPermissionResolver = Callable[[str], str]
 
 
 def evaluate_tool_call(
     tool_name: str,
     tool_input: dict[str, Any],
+    *,
+    external_permission: str | None = None,
 ) -> PermissionResult:
     """
     根据工具名称和参数判断是否允许执行。
@@ -110,6 +117,26 @@ def evaluate_tool_call(
         return PermissionResult(
             decision=PermissionDecision.ALLOW,
             reason="该工具没有高风险外部副作用",
+        )
+
+    # MCP Server 的 readOnlyHint/destructiveHint 只是服务端声明，
+    # 最终授权必须来自 Host 自己维护的策略。
+    if tool_name.startswith("mcp__"):
+        if external_permission is None:
+            return PermissionResult(
+                decision=PermissionDecision.DENY,
+                reason="MCP 工具没有 Host 权限策略",
+            )
+        try:
+            decision = PermissionDecision(external_permission)
+        except ValueError:
+            return PermissionResult(
+                decision=PermissionDecision.DENY,
+                reason=f"MCP 工具权限策略非法：{external_permission!r}",
+            )
+        return PermissionResult(
+            decision=decision,
+            reason=f"MCP 外部工具使用 Host 策略：{external_permission}",
         )
 
     if tool_name in COMMAND_TOOLS:
@@ -213,10 +240,12 @@ class PermissionHook:
     def __init__(
         self,
         approval_callback: ApprovalCallback | None,
+        external_permission_resolver: ExternalPermissionResolver | None = None,
     ) -> None:
         # 审批回调属于一次 Agent 运行时依赖，
         # 不应该由权限策略模块直接读取控制台。
         self._approval_callback = approval_callback
+        self._external_permission_resolver = external_permission_resolver
 
     def before_tool(
         self,
@@ -227,6 +256,14 @@ class PermissionHook:
         permission = evaluate_tool_call(
             tool_name=context.tool_name,
             tool_input=context.tool_input,
+            external_permission=(
+                self._external_permission_resolver(context.tool_name)
+                if (
+                    self._external_permission_resolver is not None
+                    and context.tool_name.startswith("mcp__")
+                )
+                else None
+            ),
         )
 
         if permission.decision == PermissionDecision.ALLOW:
