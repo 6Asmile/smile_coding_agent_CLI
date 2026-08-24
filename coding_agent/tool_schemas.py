@@ -9,6 +9,13 @@ from coding_agent.command_tools import (
     MAX_COMMAND_ARGUMENTS,
     MAX_COMMAND_TIMEOUT_SECONDS,
 )
+from coding_agent.cron.expression import (
+    MAX_CRON_EXPRESSION_CHARS,
+)
+from coding_agent.cron.models import (
+    MAX_CRON_PROMPT_CHARS,
+    MAX_TIMEZONE_CHARS,
+)
 from coding_agent.planning import MAX_PLAN_ITEM_CHARS, MAX_PLAN_ITEMS
 from coding_agent.tasks.models import (
     MAX_TASK_DEPENDENCIES,
@@ -447,6 +454,112 @@ TOOLS: list[dict[str, Any]] = [
                 }
             },
             "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "schedule_cron",
+        "description": (
+            "创建一条未来按照五字段 Cron 表达式触发的任务计划。"
+            "该工具只登记未来任务，不会立即执行 prompt。"
+            "例如每天 09:00 使用 0 9 * * *，"
+            "每 5 分钟使用 */5 * * * *。"
+            "如果用户只要求立即完成当前任务，不要调用本工具。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "cron": {
+                    "type": "string",
+                    "description": (
+                        "五字段 Cron 表达式，字段顺序为：分钟、小时、日、月、星期。不支持秒字段。"
+                    ),
+                    "minLength": 9,
+                    "maxLength": (MAX_CRON_EXPRESSION_CHARS),
+                    # Schema 只检查必须恰好有五个非空字段。
+                    #
+                    # 字段范围、步长和组合合法性仍由
+                    # CronExpression + croniter 统一校验。
+                    "pattern": (r"^\S+(?:\s+\S+){4}$"),
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": (
+                        "计划到期后作为新用户消息"
+                        "交给主 Agent 执行的完整任务描述。"
+                        "它应该描述实际工作，"
+                        "而不是只写“执行一下”。"
+                    ),
+                    "minLength": 1,
+                    "maxLength": (MAX_CRON_PROMPT_CHARS),
+                },
+                "timezone": {
+                    "type": "string",
+                    "description": (
+                        "用于解释 Cron 表达式的 IANA 时区，例如 Asia/Shanghai、Asia/Tokyo 或 UTC。"
+                    ),
+                    "minLength": 1,
+                    "maxLength": MAX_TIMEZONE_CHARS,
+                    "default": "Asia/Shanghai",
+                },
+                "recurring": {
+                    "type": "boolean",
+                    "description": (
+                        "是否在每次成功投递后继续计算下一次触发时间。false 表示只触发一次。"
+                    ),
+                    "default": True,
+                },
+                "durable": {
+                    "type": "boolean",
+                    "description": (
+                        "是否持久化任务。"
+                        "true 表示进程重启后仍可恢复；"
+                        "false 表示仅在当前进程会话中存在。"
+                    ),
+                    "default": True,
+                },
+            },
+            "required": [
+                "cron",
+                "prompt",
+            ],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_crons",
+        "description": (
+            "列出当前所有可见的 Cron 任务计划，"
+            "包括持久化任务和当前会话任务。"
+            "返回任务 ID、Cron 表达式、业务时区、"
+            "下一次触发时间、持久化类型和投递状态。"
+            "在取消任务前，如果不知道准确 Job ID，"
+            "应先调用本工具查询。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cancel_cron",
+        "description": (
+            "根据 Cron Job ID 取消一条任务计划。"
+            "取消后，该任务不会再产生新的定时执行轮次。"
+            "如果任务已经进入排队或投递状态，"
+            "相关待处理投递也会一并清除。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": ("需要取消的 Cron Job ID，格式为 cron_ 加 8 位十六进制字符。"),
+                    "pattern": (r"^cron_[0-9a-f]{8}$"),
+                }
+            },
+            "required": ["job_id"],
             "additionalProperties": False,
         },
     },

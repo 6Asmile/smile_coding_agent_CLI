@@ -47,6 +47,7 @@ READ_ONLY_TOOLS = {
     "search_text",
     "get_task",
     "list_tasks",
+    "list_crons",
 }
 
 # 写操作具有副作用，当前阶段必须由用户批准。
@@ -58,6 +59,17 @@ WRITE_TOOLS = {
 # 即使命令看似只读，第一阶段也必须由用户批准。
 COMMAND_TOOLS = {
     "run_command",
+}
+# Cron 修改工具会改变未来的系统行为。
+#
+# schedule_cron 会建立未来自动执行；
+# cancel_cron 会删除已有计划。
+#
+# 即使它们不直接修改工作区文件，
+# 也必须由用户明确批准。
+CRON_MUTATION_TOOLS = {
+    "schedule_cron",
+    "cancel_cron",
 }
 # 只修改当前 Agent 内部状态，不修改用户文件或外部系统。
 SAFE_INTERNAL_TOOLS = {
@@ -113,6 +125,51 @@ def evaluate_tool_call(
         return PermissionResult(
             decision=PermissionDecision.ASK,
             reason=(f"该操作将启动受限子进程：{command_preview}"),
+        )
+
+    if tool_name in CRON_MUTATION_TOOLS:
+        if tool_name == "schedule_cron":
+            cron_expression = str(
+                tool_input.get(
+                    "cron",
+                    "<未提供 Cron 表达式>",
+                )
+            )
+            prompt = str(
+                tool_input.get(
+                    "prompt",
+                    "<未提供任务描述>",
+                )
+            )
+            durable = tool_input.get(
+                "durable",
+                True,
+            )
+
+            return PermissionResult(
+                decision=PermissionDecision.ASK,
+                reason=(
+                    "该操作将创建未来自动执行的 "
+                    "Cron 任务："
+                    f"cron={cron_expression!r}，"
+                    f"prompt={prompt!r}，"
+                    f"durable={durable!r}"
+                ),
+            )
+
+        job_id = str(
+            tool_input.get(
+                "job_id",
+                "<未提供 Job ID>",
+            )
+        )
+
+        return PermissionResult(
+            decision=PermissionDecision.ASK,
+            reason=(
+                "该操作将取消 Cron 任务："
+                f"{job_id}"
+            ),
         )
 
     if tool_name in WRITE_TOOLS:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -363,6 +363,192 @@ class CronJob:
             revision=1,
             created_at=now_text,
             updated_at=now_text,
+        )
+
+    def _validate_transition_time(
+        self,
+        moment: datetime,
+        *,
+        action_name: str,
+    ) -> datetime:
+        """
+        校验状态转换时间，并转换成 UTC。
+
+        状态转换时间不能早于当前 updated_at，
+        否则会让领域记录的时间倒退。
+        """
+
+        aware_moment = validate_aware_datetime(
+            moment,
+            field_name=action_name,
+        )
+        utc_moment = aware_moment.astimezone(UTC)
+        current_updated_at = parse_utc_text(
+            self.updated_at,
+            field_name="updated_at",
+        )
+
+        if utc_moment < current_updated_at:
+            raise CronValidationError(
+                f"{action_name} 不能早于 "
+                "Cron Job 当前 updated_at"
+            )
+
+        return utc_moment
+
+    def is_due(
+        self,
+        moment: datetime,
+    ) -> bool:
+        """
+        判断当前计划是否已经到期且可以进入待投递状态。
+
+        已经 pending 的任务不再次报告 due，
+        防止 Scheduler 重复投递。
+        """
+
+        aware_moment = validate_aware_datetime(
+            moment,
+            field_name="moment",
+        )
+        utc_moment = aware_moment.astimezone(UTC)
+        next_run_at = parse_utc_text(
+            self.next_run_at,
+            field_name="next_run_at",
+        )
+
+        return (
+            not self.pending_delivery
+            and utc_moment >= next_run_at
+        )
+
+    def mark_due(
+        self,
+        *,
+        moment: datetime,
+    ) -> CronJob:
+        """
+        把已经到期的计划转换为等待投递状态。
+
+        last_fired_at 保存计划触发时间，
+        而不是 Scheduler 实际发现任务的时间。
+        """
+
+        transition_time = (
+            self._validate_transition_time(
+                moment,
+                action_name="mark_due moment",
+            )
+        )
+
+        if self.pending_delivery:
+            raise CronValidationError(
+                f"Cron Job {self.job_id} "
+                "已经处于等待投递状态"
+            )
+
+        scheduled_time = parse_utc_text(
+            self.next_run_at,
+            field_name="next_run_at",
+        )
+
+        if transition_time < scheduled_time:
+            raise CronValidationError(
+                f"Cron Job {self.job_id} "
+                "尚未到达 next_run_at"
+            )
+
+        return replace(
+            self,
+            pending_delivery=True,
+
+            # 这里保存计划触发点，
+            # 而不是可能晚几秒甚至几分钟的轮询时间。
+            last_fired_at=(
+                scheduled_time.isoformat()
+            ),
+
+            revision=self.revision + 1,
+            updated_at=(
+                transition_time.isoformat()
+            ),
+        )
+
+    def acknowledge_delivery(
+        self,
+        *,
+        moment: datetime,
+    ) -> CronJob | None:
+        """
+        确认待投递任务已经进入 Agent 主循环。
+
+        周期任务返回下一状态快照；
+        单次任务返回 None，表示应从 Store 删除。
+        """
+
+        transition_time = (
+            self._validate_transition_time(
+                moment,
+                action_name=(
+                    "acknowledge_delivery moment"
+                ),
+            )
+        )
+
+        if not self.pending_delivery:
+            raise CronValidationError(
+                f"Cron Job {self.job_id} "
+                "当前没有等待确认的投递"
+            )
+
+        if self.last_fired_at is None:
+            # 正常情况下 __post_init__ 已经阻止此状态，
+            # 这里保留防御性检查，避免未来修改破坏假设。
+            raise RuntimeError(
+                "等待投递的 Cron Job "
+                "缺少 last_fired_at"
+            )
+
+        if not self.recurring:
+            # 单次任务确认成功后不再存在下一触发点。
+            #
+            # 真正删除文件由 Service / Store 完成，
+            # 领域模型通过 None 表达“没有下一状态”。
+            return None
+
+        timezone_info = ZoneInfo(self.timezone)
+        local_transition_time = (
+            transition_time.astimezone(
+                timezone_info
+            )
+        )
+
+        # 当前采用 skip missed runs 策略：
+        # 从实际确认时间之后计算下一次触发点，
+        # 不在服务恢复后补发所有错过的历史周期。
+        next_local_run = (
+            self.expression.next_after(
+                local_transition_time
+            )
+        )
+        next_run_at = datetime_to_utc_text(
+            next_local_run,
+            field_name="next_run_at",
+        )
+
+        return replace(
+            self,
+            pending_delivery=False,
+            next_run_at=next_run_at,
+
+            # last_fired_at 保留最近一次计划触发点，
+            # 供审计、去重和故障排查使用。
+            last_fired_at=self.last_fired_at,
+
+            revision=self.revision + 1,
+            updated_at=(
+                transition_time.isoformat()
+            ),
         )
 
     @classmethod

@@ -9,6 +9,7 @@ class CronValidationError(ValueError):
     它不表示磁盘、线程或模型供应商发生故障。
     """
 
+
 class CronJobNotFoundError(FileNotFoundError):
     """指定的 Cron Job 不存在。"""
 

@@ -59,10 +59,16 @@ class FileCronStore:
     def _ensure_root(self) -> None:
         """按需创建存储目录，并验证它确实是目录。"""
 
-        self._root.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+        try:
+            self._root.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+        except FileExistsError as error:
+            raise CronValidationError(
+                "Cron Store 根路径不是目录："
+                f"{self._root}"
+            ) from error
 
         if not self._root.is_dir():
             raise CronValidationError(
@@ -346,3 +352,58 @@ class FileCronStore:
                 temporary_path.unlink(
                     missing_ok=True
                 )
+
+    def delete(
+        self,
+        job_id: object,
+        *,
+        expected_revision: int,
+    ) -> CronJob:
+        """
+        使用 revision 检查删除 durable Cron Job。
+
+        返回被删除前的最终状态，
+        便于调用方记录审计信息。
+        """
+
+        normalized_id = validate_cron_job_id(
+            job_id
+        )
+
+        if (
+            not isinstance(expected_revision, int)
+            or isinstance(expected_revision, bool)
+            or expected_revision < 1
+        ):
+            raise CronValidationError(
+                "expected_revision 必须是 "
+                "大于等于 1 的整数"
+            )
+
+        with self._lock:
+            current = self.load(normalized_id)
+
+            if current.revision != expected_revision:
+                raise CronJobRevisionConflictError(
+                    f"Cron Job {normalized_id} "
+                    "已经被更新："
+                    f"期望 revision="
+                    f"{expected_revision}，"
+                    f"实际 revision="
+                    f"{current.revision}"
+                )
+
+            path = self._path_for(normalized_id)
+
+            try:
+                path.unlink()
+            except FileNotFoundError as error:
+                # load() 与 unlink() 之间仍可能发生文件变化。
+                # 当前 RLock 只能约束本进程线程，
+                # 不能约束外部进程。
+                raise CronJobNotFoundError(
+                    f"Cron Job 不存在："
+                    f"{normalized_id}"
+                ) from error
+
+            return current

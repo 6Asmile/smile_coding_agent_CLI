@@ -12,6 +12,9 @@ from coding_agent.command_tools import (
     run_command,
     validate_command_request,
 )
+from coding_agent.cron.tools import (
+    CronToolAdapter,
+)
 from coding_agent.errors import SubagentExecutionError
 from coding_agent.hooks import (
     HookEvent,
@@ -64,6 +67,15 @@ class ToolExecutionContext:
     # 不能在每个工具调用中重新创建，否则后台 Job
     # 和完成通知会在工具调用结束后丢失。
     background_manager: BackgroundManager | None = None
+
+    # S12 Cron 工具适配器。
+    #
+    # Adapter 必须由根 Agent Harness 创建并注入，
+    # 不能在每次工具调用中重新创建。
+    #
+    # 如果每次调用都创建新的 Scheduler，
+    # durable=false 的会话计划和内存投递队列会丢失。
+    cron_tool_adapter: CronToolAdapter | None = None
 
     # 当前真实工具调用 ID。
     #
@@ -347,6 +359,80 @@ def _handle_run_command(
         False,
     )
 
+def _require_cron_tool_adapter(
+    context: ToolExecutionContext,
+) -> CronToolAdapter | None:
+    """
+    取得当前根任务共享的 Cron Adapter。
+
+    这里返回 None，由 Handler 转换成模型可理解的工具错误，
+    不把 Harness 尚未注入依赖伪装成用户参数错误。
+    """
+
+    return context.cron_tool_adapter
+
+
+def _handle_schedule_cron(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """创建未来任务计划。"""
+
+    adapter = _require_cron_tool_adapter(
+        context
+    )
+
+    if adapter is None:
+        return (
+            "CronToolAdapter 尚未初始化",
+            True,
+        )
+
+    result = adapter.schedule(tool_input)
+
+    return result, False
+
+
+def _handle_list_crons(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """列出当前可见的 Cron 计划。"""
+
+    adapter = _require_cron_tool_adapter(
+        context
+    )
+
+    if adapter is None:
+        return (
+            "CronToolAdapter 尚未初始化",
+            True,
+        )
+
+    result = adapter.list_jobs(tool_input)
+
+    return result, False
+
+
+def _handle_cancel_cron(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """取消指定 Cron 计划。"""
+
+    adapter = _require_cron_tool_adapter(
+        context
+    )
+
+    if adapter is None:
+        return (
+            "CronToolAdapter 尚未初始化",
+            True,
+        )
+
+    result = adapter.cancel(tool_input)
+
+    return result, False
 
 def _handle_update_plan(
     tool_input: dict[str, Any],
@@ -510,6 +596,9 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "claim_task": _handle_claim_task,
     "complete_task": _handle_complete_task,
     "delegate_to_explorer": _handle_delegate_to_explorer,
+    "schedule_cron": _handle_schedule_cron,
+    "list_crons": _handle_list_crons,
+    "cancel_cron": _handle_cancel_cron,
 }
 
 
@@ -522,6 +611,7 @@ def _dispatch_tool(
     subagent_callback: SubagentCallback | None = None,
     task_service: TaskService | None = None,
     background_manager: BackgroundManager | None = None,
+    cron_tool_adapter: CronToolAdapter | None = None,
     tool_call_id: str = "internal_tool_call",
     agent_name: str = "main-agent",
 ) -> tuple[str, bool]:
@@ -538,6 +628,7 @@ def _dispatch_tool(
         skill_loader=skill_loader,
         task_service=task_service,
         background_manager=background_manager,
+        cron_tool_adapter=cron_tool_adapter,
         tool_call_id=tool_call_id,
         agent_name=agent_name,
     )
@@ -572,6 +663,7 @@ def execute_tool_with_hooks(
     skill_loader: SkillLoader | None = None,
     task_service: TaskService | None = None,
     background_manager: BackgroundManager | None = None,
+    cron_tool_adapter: CronToolAdapter | None = None,
 ) -> tuple[str, bool]:
     """执行工具，并在工具生命周期前后触发 Hooks。"""
 
@@ -630,6 +722,7 @@ def execute_tool_with_hooks(
             background_manager=background_manager,
             tool_call_id=tool_call_id,
             agent_name=agent_name,
+            cron_tool_adapter=(cron_tool_adapter),
         )
 
     except Exception as error:

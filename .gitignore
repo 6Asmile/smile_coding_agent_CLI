@@ -70,3 +70,4 @@ artifacts/*
 # ==============================
 .memory/
 .tasks/
+.cron/
