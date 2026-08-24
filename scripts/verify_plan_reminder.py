@@ -3,6 +3,8 @@
 from coding_agent.planning import (
     PLAN_REMINDER_TEXT,
     PlanReminderTracker,
+    PlanStatus,
+    PlanStore,
 )
 
 
@@ -36,6 +38,7 @@ def verify_third_round_reminder() -> None:
 
     first_result = tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     check(
@@ -49,6 +52,7 @@ def verify_third_round_reminder() -> None:
 
     second_result = tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     check(
@@ -62,6 +66,7 @@ def verify_third_round_reminder() -> None:
 
     third_result = tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     check(
@@ -81,9 +86,11 @@ def verify_successful_plan_update_resets_counter() -> None:
 
     tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
     tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     check(
@@ -93,6 +100,7 @@ def verify_successful_plan_update_resets_counter() -> None:
 
     result = tracker.observe_tool_round(
         plan_updated=True,
+        plan_active=True,
     )
 
     check(
@@ -117,14 +125,17 @@ def verify_failed_plan_update_does_not_reset() -> None:
 
     tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
     tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     # 这一次代表 update_plan 返回了工具错误。
     third_result = tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     check(
@@ -145,10 +156,12 @@ def verify_new_cycle_after_reminder() -> None:
     for _ in range(3):
         tracker.observe_tool_round(
             plan_updated=False,
+            plan_active=True,
         )
 
     next_result = tracker.observe_tool_round(
         plan_updated=False,
+        plan_active=True,
     )
 
     check(
@@ -180,6 +193,74 @@ def verify_invalid_interval_is_rejected() -> None:
     )
 
 
+def verify_missing_plan_never_reminds() -> None:
+    """验证纯 Task System 等无 Plan 链路不会产生误报。"""
+
+    tracker = PlanReminderTracker()
+
+    for _ in range(10):
+        result = tracker.observe_tool_round(
+            plan_updated=False,
+            plan_active=False,
+        )
+        check(
+            result is None,
+            "没有活动 Plan 时工具轮次不产生提醒",
+        )
+
+    check(
+        tracker.rounds_since_plan_update == 0,
+        "没有活动 Plan 时不累计提醒轮次",
+    )
+
+
+def verify_completed_plan_deactivates_reminder() -> None:
+    """验证计划全部完成后会清除旧提醒计数。"""
+
+    store = PlanStore()
+    tracker = PlanReminderTracker()
+
+    store.update(
+        raw_items=[
+            {
+                "id": "inspect",
+                "content": "检查实现",
+                "status": PlanStatus.IN_PROGRESS.value,
+            }
+        ]
+    )
+
+    check(store.has_active_plan, "存在未完成计划项时 Plan 处于活动状态")
+
+    tracker.observe_tool_round(
+        plan_updated=False,
+        plan_active=store.has_active_plan,
+    )
+
+    store.update(
+        raw_items=[
+            {
+                "id": "inspect",
+                "content": "检查实现",
+                "status": PlanStatus.COMPLETED.value,
+            }
+        ]
+    )
+
+    check(not store.has_active_plan, "全部计划项完成后 Plan 不再活动")
+
+    result = tracker.observe_tool_round(
+        plan_updated=False,
+        plan_active=store.has_active_plan,
+    )
+
+    check(result is None, "已完成 Plan 不产生未更新提醒")
+    check(
+        tracker.rounds_since_plan_update == 0,
+        "Plan 完成后历史提醒轮次被清零",
+    )
+
+
 def main() -> None:
     """执行全部离线验证。"""
 
@@ -189,6 +270,8 @@ def main() -> None:
     verify_failed_plan_update_does_not_reset()
     verify_new_cycle_after_reminder()
     verify_invalid_interval_is_rejected()
+    verify_missing_plan_never_reminds()
+    verify_completed_plan_deactivates_reminder()
 
     print()
     print("计划提醒状态机离线验证通过")

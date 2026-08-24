@@ -11,8 +11,8 @@ MAX_PLAN_ITEMS = 8
 # 单个计划项的最大字符数。
 MAX_PLAN_ITEM_CHARS = 200
 
-# 连续多少个工具调用轮次没有成功更新计划时，
-# 向模型注入一次计划提醒。
+# 存在活动 Plan 时，连续多少个工具调用轮次
+# 没有成功更新计划，才向模型注入一次提醒。
 PLAN_REMINDER_TOOL_ROUNDS = 3
 
 
@@ -32,7 +32,7 @@ PLAN_REMINDER_TEXT = """
 
 class PlanReminderTracker:
     """
-    记录模型连续多少个工具调用轮次没有更新计划。
+    在 Plan 活动期间，记录模型连续多少个工具调用轮次没有更新计划。
 
     注意这里统计的是“工具调用轮次”，不是单个工具数量。
     同一轮即使并行调用三个工具，也只计算一个轮次。
@@ -58,9 +58,13 @@ class PlanReminderTracker:
         self,
         *,
         plan_updated: bool,
+        plan_active: bool,
     ) -> str | None:
         """
         观察一个已经完成的工具调用轮次。
+
+        plan_active 由 PlanStore 的真实状态提供，不能仅根据本轮
+        是否出现 update_plan 推断；否则纯 Task System 链路会误报。
 
         返回 None：
             当前不需要提醒。
@@ -68,6 +72,13 @@ class PlanReminderTracker:
         返回字符串：
             应把提醒作为文本块追加到本轮工具结果中。
         """
+
+        if not plan_active:
+            # 没有计划，或者计划已经全部完成时，
+            # 普通工具轮次不应该触发“计划未更新”提醒。
+            # 同时清除旧计数，避免下一份计划继承历史轮次。
+            self._rounds_since_plan_update = 0
+            return None
 
         if plan_updated:
             # 只有成功更新计划，才能把计数器清零。
@@ -113,6 +124,15 @@ class PlanStore:
 
     def __init__(self) -> None:
         self._items: dict[str, PlanItem] = {}
+
+    @property
+    def has_active_plan(self) -> bool:
+        """返回当前是否存在至少一个尚未完成的计划项。"""
+
+        return any(
+            item.status != PlanStatus.COMPLETED
+            for item in self._items.values()
+        )
 
     def update(
         self,

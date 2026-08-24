@@ -10,6 +10,11 @@ from coding_agent.command_tools import (
     MAX_COMMAND_TIMEOUT_SECONDS,
 )
 from coding_agent.planning import MAX_PLAN_ITEM_CHARS, MAX_PLAN_ITEMS
+from coding_agent.tasks.models import (
+    MAX_TASK_DEPENDENCIES,
+    MAX_TASK_DESCRIPTION_CHARS,
+    MAX_TASK_SUBJECT_CHARS,
+)
 from coding_agent.workspace_tools import (
     MAX_EDIT_TEXT_CHARS,
     MAX_GLOB_PATTERN_CHARS,
@@ -160,7 +165,12 @@ TOOLS: list[dict[str, Any]] = [
             "ruff 的第一个参数必须是 check，"
             "例如 ['check', 'calculator.py', 'test_calculator.py']。"
             "不支持 Shell 字符串、管道、重定向或任意程序。"
-            "执行前需要用户批准。"
+            "命令默认同步执行；只有确实需要在命令运行期间"
+            "继续处理其他独立工作时，才设置 "
+            "run_in_background=true。"
+            "后台执行会立即返回 Background Job ID，"
+            "完成结果将在后续轮次作为独立通知出现。"
+            "无论同步还是后台执行，执行前都需要用户批准。"
         ),
         "input_schema": {
             "type": "object",
@@ -192,6 +202,17 @@ TOOLS: list[dict[str, Any]] = [
                     "minimum": 1,
                     "maximum": MAX_COMMAND_TIMEOUT_SECONDS,
                     "default": DEFAULT_COMMAND_TIMEOUT_SECONDS,
+                },
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": (
+                        "是否把命令提交到后台执行。"
+                        "默认为 false，表示当前工具调用等待命令完成。"
+                        "只有需要在执行命令期间继续调查、读取或处理"
+                        "其他独立工作时，才显式设置为 true。"
+                        "后台执行不会绕过命令审批和安全校验。"
+                    ),
+                    "default": False,
                 },
             },
             "required": ["program"],
@@ -239,6 +260,116 @@ TOOLS: list[dict[str, Any]] = [
                 }
             },
             "required": ["items"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "create_task",
+        "description": (
+            "创建一条可跨会话恢复的持久化任务，并返回运行时生成的任务 ID。"
+            "构建依赖图时必须先创建全部任务节点，取得真实 ID 后再调用 update_task。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "subject": {
+                    "type": "string",
+                    "description": "简短、清晰的任务标题。",
+                    "minLength": 1,
+                    "maxLength": MAX_TASK_SUBJECT_CHARS,
+                },
+                "description": {
+                    "type": "string",
+                    "description": "恢复任务时仍然足够执行的完整描述。",
+                    "maxLength": MAX_TASK_DESCRIPTION_CHARS,
+                    "default": "",
+                },
+            },
+            "required": ["subject"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_task",
+        "description": (
+            "使用 create_task 已返回的真实 ID，为 pending 且未认领的持久化任务追加依赖。"
+            "禁止猜测任务 ID；自依赖、缺失依赖和循环依赖会被拒绝。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": "^task_[0-9a-f]{8}$",
+                },
+                "addBlockedBy": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_TASK_DEPENDENCIES,
+                    "items": {
+                        "type": "string",
+                        "pattern": "^task_[0-9a-f]{8}$",
+                    },
+                },
+            },
+            "required": ["task_id", "addBlockedBy"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_tasks",
+        "description": ("列出持久化任务板中的任务状态、owner、依赖和当前可认领任务。"),
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_task",
+        "description": "按任务 ID 读取完整持久化任务记录。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": "^task_[0-9a-f]{8}$",
+                }
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "claim_task",
+        "description": (
+            "认领一条全部前置依赖已经完成的 pending 任务。"
+            "owner 由 Harness 根据当前 Agent 身份填写，不能由模型伪造。"
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": "^task_[0-9a-f]{8}$",
+                }
+            },
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "complete_task",
+        "description": ("完成当前 Agent 已认领的 in_progress 任务，并返回刚刚被解锁的下游任务。"),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "pattern": "^task_[0-9a-f]{8}$",
+                }
+            },
+            "required": ["task_id"],
             "additionalProperties": False,
         },
     },

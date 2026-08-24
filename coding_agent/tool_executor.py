@@ -6,7 +6,12 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
 
-from coding_agent.command_tools import DEFAULT_COMMAND_TIMEOUT_SECONDS, run_command
+from coding_agent.background import BackgroundManager
+from coding_agent.command_tools import (
+    DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    run_command,
+    validate_command_request,
+)
 from coding_agent.errors import SubagentExecutionError
 from coding_agent.hooks import (
     HookEvent,
@@ -21,6 +26,8 @@ from coding_agent.permissions import (
 )
 from coding_agent.planning import PlanStore
 from coding_agent.skills import SkillLoader
+from coding_agent.tasks.errors import TaskSystemError
+from coding_agent.tasks.service import TaskService
 from coding_agent.workspace_tools import (
     MAX_READ_LINES,
     edit_file,
@@ -47,6 +54,26 @@ class ToolExecutionContext:
 
     # load_skill 使用的当前 Skill 目录。
     skill_loader: SkillLoader | None = None
+
+    # S10 持久化任务服务；与会话级 PlanStore 相互独立。
+    task_service: TaskService | None = None
+
+    # S11 后台命令执行管理器。
+    #
+    # Manager 必须由当前根 Agent 创建并注入，
+    # 不能在每个工具调用中重新创建，否则后台 Job
+    # 和完成通知会在工具调用结束后丢失。
+    background_manager: BackgroundManager | None = None
+
+    # 当前真实工具调用 ID。
+    #
+    # 该 ID 由 Harness 从模型响应中取得，
+    # 只用于审计 Background Job 的来源，
+    # 不能信任模型自己在参数中提供 ID。
+    tool_call_id: str = "internal_tool_call"
+
+    # owner 必须由 Harness 注入，不能信任模型参数。
+    agent_name: str = "main-agent"
 
 
 # 所有 Handler 使用统一签名：
@@ -214,25 +241,110 @@ def _handle_edit_file(
 
 def _handle_run_command(
     tool_input: dict[str, Any],
-    _context: ToolExecutionContext,
+    context: ToolExecutionContext,
 ) -> tuple[str, bool]:
-    """执行受限命令，并根据退出状态设置错误标记。"""
+    """
+    同步执行或提交后台受限命令。
 
-    execution_result = run_command(
-        program=tool_input["program"],
-        arguments=tool_input.get(
-            "arguments",
-            [],
-        ),
-        timeout_seconds=tool_input.get(
-            "timeout_seconds",
-            DEFAULT_COMMAND_TIMEOUT_SECONDS,
-        ),
+    run_in_background 缺省为 False，
+    保持原有同步工具行为兼容。
+    """
+
+    program = tool_input["program"]
+    arguments = tool_input.get(
+        "arguments",
+        [],
+    )
+    timeout_seconds = tool_input.get(
+        "timeout_seconds",
+        DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    )
+    run_in_background = tool_input.get(
+        "run_in_background",
+        False,
+    )
+
+    # Schema 会约束模型请求，但内部测试或其他 Python
+    # 调用方可能绕过 Schema，因此 Handler 仍要防御。
+    if not isinstance(run_in_background, bool):
+        return (
+            "run_in_background 必须是布尔值",
+            True,
+        )
+
+    if not run_in_background:
+        # 未显式开启后台模式时，
+        # 完全保留原同步命令执行语义。
+        execution_result = run_command(
+            program=program,
+            arguments=arguments,
+            timeout_seconds=timeout_seconds,
+        )
+
+        return (
+            execution_result.format_for_agent(),
+            execution_result.is_error,
+        )
+
+    if context.background_manager is None:
+        return (
+            "BackgroundManager 尚未初始化",
+            True,
+        )
+
+    # 必须先预检，再返回“后台 Job 已接受”。
+    #
+    # 真正执行时 LocalCommandRunner 还会再次检查，
+    # 用于防御预检与执行之间的文件状态变化。
+    (
+        normalized_program,
+        normalized_arguments,
+    ) = validate_command_request(
+        program=program,
+        arguments=arguments,
+        timeout_seconds=timeout_seconds,
+    )
+
+    job = context.background_manager.submit(
+        source_tool_call_id=context.tool_call_id,
+        agent_name=context.agent_name,
+        program=normalized_program,
+        arguments=normalized_arguments,
+        timeout_seconds=timeout_seconds,
+    )
+
+    # Thread.start() 本身极少失败。
+    # 如果发生，Manager 会立即返回 FAILED Job。
+    if job.is_terminal:
+        return (
+            (
+                "后台命令启动失败：\n"
+                f"Background Job ID：{job.job_id}\n"
+                f"状态：{job.status.value}\n"
+                f"错误：{job.error or '未知错误'}"
+            ),
+            True,
+        )
+
+    command_display = json.dumps(
+        [
+            job.program,
+            *job.arguments,
+        ],
+        ensure_ascii=False,
     )
 
     return (
-        execution_result.format_for_agent(),
-        execution_result.is_error,
+        (
+            "后台命令已接受：\n"
+            f"Background Job ID：{job.job_id}\n"
+            f"命令：{command_display}\n"
+            f"超时：{job.timeout_seconds} 秒\n"
+            "状态：running\n"
+            "完成结果将在后续轮次作为独立通知提供；"
+            "不要重复执行相同命令。"
+        ),
+        False,
     )
 
 
@@ -246,6 +358,95 @@ def _handle_update_plan(
         return "计划工具尚未初始化", True
 
     result = context.plan_store.update(raw_items=tool_input["items"])
+    return result, False
+
+
+def _require_task_service(context: ToolExecutionContext) -> TaskService:
+    """取得任务服务，未初始化时返回明确错误。"""
+
+    if context.task_service is None:
+        raise TaskSystemError("TaskService 尚未初始化")
+    return context.task_service
+
+
+def _handle_create_task(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """创建持久化任务并返回真实 ID。"""
+
+    service = _require_task_service(context)
+    task = service.create(
+        subject=tool_input["subject"],
+        description=tool_input.get("description", ""),
+    )
+    return f"已创建 {task.task_id}: {task.subject}", False
+
+
+def _handle_update_task(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """为已有任务追加依赖边。"""
+
+    service = _require_task_service(context)
+    task = service.add_dependencies(
+        task_id=tool_input["task_id"],
+        dependency_ids=tool_input["addBlockedBy"],
+    )
+    dependencies = ", ".join(task.blocked_by) or "无"
+    return f"已更新 {task.task_id} blockedBy: {dependencies}", False
+
+
+def _handle_list_tasks(
+    _tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """列出任务板和当前就绪任务。"""
+
+    return _require_task_service(context).render_list(), False
+
+
+def _handle_get_task(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """读取单条完整任务记录。"""
+
+    service = _require_task_service(context)
+    return service.render_task(service.get(tool_input["task_id"])), False
+
+
+def _handle_claim_task(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """以当前真实 Agent 身份认领任务。"""
+
+    service = _require_task_service(context)
+    task = service.claim(
+        task_id=tool_input["task_id"],
+        owner=context.agent_name,
+    )
+    return f"已认领 {task.task_id}: {task.subject} owner={task.owner}", False
+
+
+def _handle_complete_task(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """完成当前 Agent 拥有的任务并报告新解锁节点。"""
+
+    service = _require_task_service(context)
+    task, newly_ready = service.complete(
+        task_id=tool_input["task_id"],
+        owner=context.agent_name,
+    )
+    result = f"已完成 {task.task_id}: {task.subject}"
+    if newly_ready:
+        result += "\n刚刚解锁：" + ", ".join(
+            f"{item.task_id}({item.subject})" for item in newly_ready
+        )
     return result, False
 
 
@@ -302,6 +503,12 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "load_skill": _handle_load_skill,
     "run_command": _handle_run_command,
     "update_plan": _handle_update_plan,
+    "create_task": _handle_create_task,
+    "update_task": _handle_update_task,
+    "list_tasks": _handle_list_tasks,
+    "get_task": _handle_get_task,
+    "claim_task": _handle_claim_task,
+    "complete_task": _handle_complete_task,
     "delegate_to_explorer": _handle_delegate_to_explorer,
 }
 
@@ -313,6 +520,10 @@ def _dispatch_tool(
     plan_store: PlanStore | None = None,
     skill_loader: SkillLoader | None = None,
     subagent_callback: SubagentCallback | None = None,
+    task_service: TaskService | None = None,
+    background_manager: BackgroundManager | None = None,
+    tool_call_id: str = "internal_tool_call",
+    agent_name: str = "main-agent",
 ) -> tuple[str, bool]:
     """调用已经通过 Hook 检查的真实工具 Handler。"""
 
@@ -325,6 +536,10 @@ def _dispatch_tool(
         plan_store=plan_store,
         subagent_callback=subagent_callback,
         skill_loader=skill_loader,
+        task_service=task_service,
+        background_manager=background_manager,
+        tool_call_id=tool_call_id,
+        agent_name=agent_name,
     )
 
     try:
@@ -335,6 +550,8 @@ def _dispatch_tool(
             f"Explorer 子 Agent 执行失败：{error}",
             True,
         )
+    except TaskSystemError as error:
+        return str(error), True
     except KeyError as error:
         return f"工具缺少必填参数：{error.args[0]}", True
     except (TypeError, ValueError, OSError) as error:
@@ -353,6 +570,8 @@ def execute_tool_with_hooks(
     agent_name: str = "main-agent",
     hook_registry: HookRegistry | None = None,
     skill_loader: SkillLoader | None = None,
+    task_service: TaskService | None = None,
+    background_manager: BackgroundManager | None = None,
 ) -> tuple[str, bool]:
     """执行工具，并在工具生命周期前后触发 Hooks。"""
 
@@ -407,6 +626,10 @@ def execute_tool_with_hooks(
             plan_store=plan_store,
             subagent_callback=subagent_callback,
             skill_loader=skill_loader,
+            task_service=task_service,
+            background_manager=background_manager,
+            tool_call_id=tool_call_id,
+            agent_name=agent_name,
         )
 
     except Exception as error:

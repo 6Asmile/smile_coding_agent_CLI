@@ -9,12 +9,15 @@ dependencies = [
     # 调用兼容 Anthropic 协议的大模型。
     # 后续可以连接 DeepSeek 的 Anthropic 兼容接口。
     "anthropic>=0.25.0",
-
+    # 解析 Cron 表达式，并计算带时区的下一次触发时间。
+    "croniter>=6.2.4,<7",
     # 从 .env 文件读取 API Key、模型名称等本地配置。
     "python-dotenv>=1.0.0",
-
     # 后续实现权限规则、Skill 和配置文件时使用 YAML。
     "pyyaml>=6.0",
+
+    # 为 Windows 等缺少系统 IANA 时区数据库的环境提供时区数据。
+    "tzdata>=2025.2",
 ]
 
 

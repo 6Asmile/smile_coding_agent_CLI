@@ -308,25 +308,97 @@ def _build_safe_environment() -> dict[str, str]:
 
     return safe_environment
 
+def validate_command_request(
+    *,
+    program: str,
+    arguments: list[str] | tuple[str, ...] | None = None,
+    timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+) -> tuple[str, tuple[str, ...]]:
+    """
+    在不启动子进程的前提下校验命令请求。
+
+    后台命令必须在返回“已经接受”之前完成一次安全校验，
+    否则模型可能先拿到 Background Job ID，
+    随后才发现程序、参数或路径根本不合法。
+
+    返回值是：
+
+    - 规范化后的程序名称；
+    - 不可变参数元组。
+    """
+
+    if not isinstance(program, str):
+        raise TypeError(
+            "program 必须是字符串"
+        )
+
+    normalized_program = program.strip().lower()
+
+    if arguments is None:
+        normalized_arguments: tuple[str, ...] = ()
+    elif isinstance(arguments, list | tuple):
+        normalized_arguments = tuple(arguments)
+    else:
+        raise TypeError(
+            "arguments 必须是字符串列表、字符串元组或 None"
+        )
+
+    if (
+        not isinstance(timeout_seconds, int)
+        or isinstance(timeout_seconds, bool)
+        or timeout_seconds < 1
+        or timeout_seconds > MAX_COMMAND_TIMEOUT_SECONDS
+    ):
+        raise ValueError(
+            f"timeout_seconds 必须是 1 到 "
+            f"{MAX_COMMAND_TIMEOUT_SECONDS} 之间的整数"
+        )
+
+    # _build_command 不会真正启动子进程。
+    #
+    # 它只负责检查：
+    #
+    # - 程序是否在白名单；
+    # - 参数数量和长度；
+    # - 是否包含绝对路径或上级路径；
+    # - Python 文件是否真实存在；
+    # - pytest/ruff 是否使用禁止参数；
+    # - 最终 argv 是否能够安全构建。
+    _build_command(
+        program=normalized_program,
+        arguments=normalized_arguments,
+    )
+
+    return (
+        normalized_program,
+        normalized_arguments,
+    )
+
 def run_command(
     program: str,
-    arguments: list[str] | None = None,
+    arguments: list[str] | tuple[str, ...] | None = None,
     timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
 ) -> CommandExecutionResult:
     """在固定工作区中执行一个受限程序。"""
 
-    if (
-        timeout_seconds < 1
-        or timeout_seconds > MAX_COMMAND_TIMEOUT_SECONDS
-    ):
-        raise ValueError(
-            f"timeout_seconds 必须在 1 到 "
-            f"{MAX_COMMAND_TIMEOUT_SECONDS} 之间"
+    normalized_program, normalized_arguments = (
+        validate_command_request(
+            program=program,
+            arguments=arguments,
+            timeout_seconds=timeout_seconds,
         )
+    )
 
-    normalized_arguments = tuple(arguments or ())
+    # 这里故意再次构造命令。
+    #
+    # validate_command_request() 用于提交前预检；
+    # 真正执行时仍必须重新检查，因为预检和执行之间，
+    # 文件系统状态可能已经发生变化。
+    #
+    # 例如预检时 hello.py 存在，
+    # 但线程真正执行前文件被删除。
     command = _build_command(
-        program=program,
+        program=normalized_program,
         arguments=normalized_arguments,
     )
 
@@ -352,22 +424,28 @@ def run_command(
         )
 
         try:
-            process.wait(timeout=timeout_seconds)
+            process.wait(
+                timeout=timeout_seconds
+            )
         except subprocess.TimeoutExpired:
             timed_out = True
+
+            # 当前进程已经超过时限，强制终止并回收。
             process.kill()
             process.wait()
 
         output_file.flush()
         output_file.seek(0)
 
-        # 多读一个字节，用于判断输出是否超过上限。
+        # 多读取一个字节，
+        # 只用于判断真实输出是否超过上限。
         raw_output = output_file.read(
             MAX_COMMAND_OUTPUT_BYTES + 1
         )
 
     output_truncated = (
-        len(raw_output) > MAX_COMMAND_OUTPUT_BYTES
+        len(raw_output)
+        > MAX_COMMAND_OUTPUT_BYTES
     )
 
     visible_output = raw_output[
@@ -378,9 +456,13 @@ def run_command(
     )
 
     return CommandExecutionResult(
-        program=program.strip().lower(),
+        program=normalized_program,
         arguments=normalized_arguments,
-        exit_code=None if timed_out else process.returncode,
+        exit_code=(
+            None
+            if timed_out
+            else process.returncode
+        ),
         output=visible_output.rstrip(),
         timed_out=timed_out,
         output_truncated=output_truncated,

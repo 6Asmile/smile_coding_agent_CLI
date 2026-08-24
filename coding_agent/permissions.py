@@ -45,6 +45,8 @@ READ_ONLY_TOOLS = {
     "read_file",
     "load_skill",
     "search_text",
+    "get_task",
+    "list_tasks",
 }
 
 # 写操作具有副作用，当前阶段必须由用户批准。
@@ -59,7 +61,11 @@ COMMAND_TOOLS = {
 }
 # 只修改当前 Agent 内部状态，不修改用户文件或外部系统。
 SAFE_INTERNAL_TOOLS = {
+    "claim_task",
+    "complete_task",
+    "create_task",
     "update_plan",
+    "update_task",
     "delegate_to_explorer",
 }
 
