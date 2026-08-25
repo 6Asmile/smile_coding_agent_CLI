@@ -2,12 +2,15 @@
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
 # 防止单次用户任务异常巨大，直接占满模型上下文。
 MAX_USER_PROMPT_CHARS = 20_000
+# 同一根任务中完全相同的文件区间最多允许读取两次。
+# 第二次用于模型在压缩后进行一次必要复核；第三次起属于明显的路径震荡。
+MAX_IDENTICAL_READ_CALLS = 2
 
 
 class HookEvent(StrEnum):
@@ -176,6 +179,48 @@ class UserPromptValidationHook:
                 ),
             )
 
+        return None
+
+
+@dataclass(slots=True)
+class RepeatedReadGuardHook:
+    """阻止主 Agent 在同一根任务中反复读取完全相同的文件区间。"""
+
+    max_identical_reads: int = MAX_IDENTICAL_READ_CALLS
+    _counts: dict[tuple[str, int, int], int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.max_identical_reads) is not int or self.max_identical_reads < 1:
+            raise ValueError("重复读取上限必须是正整数")
+
+    def before_tool(self, context: ToolCallContext) -> HookResult | None:
+        if context.tool_name != "read_file":
+            return None
+
+        path = context.tool_input.get("path")
+        if not isinstance(path, str) or not path.strip():
+            # 畸形参数继续交给统一 Schema 校验，不在这里改变错误语义。
+            return None
+
+        start_line = context.tool_input.get("start_line", 1)
+        max_lines = context.tool_input.get("max_lines", 200)
+        if type(start_line) is not int or type(max_lines) is not int:
+            return None
+
+        signature = (path.strip().replace("\\", "/"), start_line, max_lines)
+        previous_count = self._counts.get(signature, 0)
+        if previous_count >= self.max_identical_reads:
+            return HookResult(
+                blocked=True,
+                reason=(
+                    "重复读取门禁：当前根任务已经读取相同文件区间 "
+                    f"{previous_count} 次：path={signature[0]}, "
+                    f"start_line={start_line}, max_lines={max_lines}。"
+                    "请复用已有证据、读取尚未覆盖的区间，或开始完成当前任务。"
+                ),
+            )
+
+        self._counts[signature] = previous_count + 1
         return None
 
 

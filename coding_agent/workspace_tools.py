@@ -2,15 +2,152 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 
-# Agent 本次只允许访问这个练习目录。
-# 模型不能看到，也不能操作整个项目仓库。
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WORKSPACE_ROOT = (PROJECT_ROOT / "workspaces" / "s01").resolve()
+# 没有 Git 仓库时，用这些常见文件判断项目根目录。
+#
+# 注意：Git 根目录的优先级高于这些标记。例如：
+#
+#   E:\AI_interview\                    <- .git
+#   E:\AI_interview\ai-interview-frontend\ <- package.json
+#
+# 即使 CLI 从前端子目录启动，工作区也应该是整个 Git 项目，而不是只包含
+# package.json 的前端目录。
+PROJECT_ROOT_MARKERS = frozenset(
+    {
+        "pyproject.toml",
+        "package.json",
+        "Cargo.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+    }
+)
+
+
+def detect_workspace_root(start: Path | str | None = None) -> Path:
+    """从 CLI 启动目录向上定位项目根目录。
+
+    定位顺序：
+    1. 最近的 Git 根目录；
+    2. 最近的常见项目标记目录；
+    3. 启动目录本身。
+
+    ``start`` 主要供测试和未来 ``--workspace`` 参数复用。正式 CLI 不传时，
+    使用 ``Path.cwd()``，因此“在哪个项目目录打开终端并启动 Agent”，那个
+    项目的根目录就会成为工作区边界。
+    """
+
+    start_path = Path.cwd() if start is None else Path(start)
+    resolved_start = start_path.expanduser().resolve()
+
+    if not resolved_start.exists():
+        raise FileNotFoundError(f"工作区启动路径不存在：{resolved_start}")
+
+    if resolved_start.is_file():
+        resolved_start = resolved_start.parent
+    elif not resolved_start.is_dir():
+        raise NotADirectoryError(f"工作区启动路径不是目录：{resolved_start}")
+
+    candidates = (resolved_start, *resolved_start.parents)
+
+    # 第一轮只查 Git。这样即使仓库内部某个前端目录拥有 package.json，
+    # 仍然会选中包含前后端的仓库根目录。
+    for candidate in candidates:
+        if (candidate / ".git").exists():
+            return candidate
+
+    # 非 Git 项目退化为最近的工程标记目录。
+    for candidate in candidates:
+        if any((candidate / marker).is_file() for marker in PROJECT_ROOT_MARKERS):
+            return candidate
+
+    return resolved_start
+
+
+def validate_explicit_workspace_root(root: Path | str) -> Path:
+    """校验用户通过 ``/workspace use`` 明确指定的工作区。
+
+    显式路径和 CLI 启动目录具有不同语义：这里绝不向父目录查找 Git 或
+    工程标记。除了存在性检查，还通过一次真实的临时文件写入验证 Windows
+    ACL；单独依赖 ``os.access`` 无法可靠反映当前进程是否真的能写入。
+    """
+
+    normalized_root = Path(root).expanduser().resolve()
+    if not normalized_root.exists():
+        raise FileNotFoundError(
+            f"创建 Workspace 失败：目录不存在：{normalized_root}"
+        )
+    if not normalized_root.is_dir():
+        raise NotADirectoryError(
+            f"创建 Workspace 失败：目标不是目录：{normalized_root}"
+        )
+
+    try:
+        # 实际枚举一次目录，验证当前进程拥有读取权限。
+        next(normalized_root.iterdir(), None)
+    except OSError as error:
+        raise PermissionError(
+            f"创建 Workspace 失败：没有目录读取权限：{normalized_root}"
+        ) from error
+
+    probe_path: Path | None = None
+    try:
+        file_descriptor, raw_probe_path = tempfile.mkstemp(
+            prefix=".coding-agent-workspace-probe-",
+            suffix=".tmp",
+            dir=normalized_root,
+        )
+        probe_path = Path(raw_probe_path)
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as probe_file:
+            probe_file.write("workspace-access-ok")
+    except OSError as error:
+        raise PermissionError(
+            f"创建 Workspace 失败：没有目录写入权限：{normalized_root}"
+        ) from error
+    finally:
+        if probe_path is not None and probe_path.exists():
+            try:
+                probe_path.unlink()
+            except OSError as error:
+                raise PermissionError(
+                    "创建 Workspace 失败：无法清理权限探测文件："
+                    f"{probe_path}"
+                ) from error
+
+    return normalized_root
+
+
+# 工作区在模块加载时根据 CLI 的启动目录确定。后续模型文件工具、命令工具、
+# Team 和 Worktree 都复用同一个根目录，不能各自推断出不同边界。
+PROJECT_ROOT = detect_workspace_root()
+WORKSPACE_ROOT = PROJECT_ROOT
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceContext:
+    """CLI 当前绑定的项目工作区快照。
+
+    ``initial_root`` 只在进程启动时确定；``current_root`` 可以由受控的
+    ``/workspace use`` 切换。文件工具仍允许 Teammate 通过 ContextVar 临时
+    绑定 Worktree，这不会改变 CLI 的当前项目。
+    """
+
+    initial_root: Path
+    current_root: Path
+
+
+_INITIAL_WORKSPACE_ROOT = PROJECT_ROOT
+_PROCESS_WORKSPACE_ROOT = PROJECT_ROOT
+_PROCESS_WORKSPACE_LOCK = RLock()
 
 # 主 Agent 默认使用 WORKSPACE_ROOT；每个 Teammate 可以在自己的线程上下文中
 # 临时绑定独立 Worktree。ContextVar 能同时隔离线程与 asyncio Task，避免通过
@@ -53,7 +190,57 @@ TEXT_FILE_SUFFIXES = {
 def get_workspace_root() -> Path:
     """返回当前 Agent 调用链实际使用的工作区根目录。"""
 
-    return _ACTIVE_WORKSPACE_ROOT.get() or WORKSPACE_ROOT
+    scoped_root = _ACTIVE_WORKSPACE_ROOT.get()
+    if scoped_root is not None:
+        return scoped_root
+
+    with _PROCESS_WORKSPACE_LOCK:
+        process_root = _PROCESS_WORKSPACE_ROOT
+
+    # 早期单元测试通过 monkeypatch 模块常量构造临时工作区。正式 CLI 没有
+    # 调用 set_workspace_root() 前，保留这个低风险兼容入口；一旦 CLI 显式
+    # 切换过项目，进程级状态拥有更高优先级，不能再被测试式常量替换覆盖。
+    if process_root == _INITIAL_WORKSPACE_ROOT and WORKSPACE_ROOT != _INITIAL_WORKSPACE_ROOT:
+        return Path(WORKSPACE_ROOT).resolve()
+
+    return process_root
+
+
+def get_initial_workspace_root() -> Path:
+    """返回当前 CLI 进程启动时识别的初始工作区。"""
+
+    return _INITIAL_WORKSPACE_ROOT
+
+
+def get_workspace_context() -> WorkspaceContext:
+    """返回 CLI 级工作区状态，不泄露 Teammate 的临时 Worktree Scope。"""
+
+    with _PROCESS_WORKSPACE_LOCK:
+        return WorkspaceContext(
+            initial_root=_INITIAL_WORKSPACE_ROOT,
+            current_root=_PROCESS_WORKSPACE_ROOT,
+        )
+
+
+def set_workspace_root(start: Path | str) -> Path:
+    """把 CLI 默认工作区精确切换到 ``start``。
+
+    该函数只管理进程级默认边界；调用方必须先完成 Session、Cron、Team 等
+    生命周期与访问权限检查，不能把它当作无条件的 ``cd``。项目根目录自动
+    发现只发生在 CLI 启动阶段；显式切换绝不能擅自扩大到父目录。
+    """
+
+    explicit_root = Path(start).expanduser().resolve()
+    if not explicit_root.exists():
+        raise FileNotFoundError(f"工作区不存在：{explicit_root}")
+    if not explicit_root.is_dir():
+        raise NotADirectoryError(f"工作区不是目录：{explicit_root}")
+
+    with _PROCESS_WORKSPACE_LOCK:
+        global _PROCESS_WORKSPACE_ROOT
+        _PROCESS_WORKSPACE_ROOT = explicit_root
+
+    return explicit_root
 
 
 @contextmanager

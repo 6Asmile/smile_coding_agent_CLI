@@ -7,9 +7,15 @@ Session Store 只负责保存和恢复短期消息快照，不负责模型调用
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from threading import RLock
 from typing import Any, Protocol
+
+from filelock import FileLock
 
 
 class SessionRepository(Protocol):
@@ -55,6 +61,99 @@ class InMemorySessionRepository:
         if name not in self._messages:
             raise KeyError(f"Session 不存在：{name}")
         self._messages[name] = _clone_messages(messages)
+
+
+class FileSessionRepository:
+    """把 Session 消息持久化到 CLI 用户目录，而不是业务仓库。
+
+    index.json 只保存逻辑/物理 Session 名到文件的映射；每个 Session 使用
+    独立 JSON 文件，避免更新一段对话时重写所有项目的全部会话正文。
+    """
+
+    def __init__(self, root: Path | str) -> None:
+        self.root = Path(root).expanduser().resolve()
+        self.index_path = self.root / "index.json"
+        self._thread_lock = RLock()
+        self._file_lock = FileLock(str(self.root / ".sessions.lock"))
+
+    def initialize(self) -> None:
+        # FileLock 的锁文件也位于 root 中，因此第一次启动必须先创建父目录。
+        # mkdir(exist_ok=True) 是幂等操作；真正的索引初始化仍由进程锁保护。
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._thread_lock, self._file_lock:
+            if not self.index_path.exists():
+                self._write_json(self.index_path, {"schema_version": 1, "sessions": {}})
+
+    def _read_index(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise RuntimeError(f"Session 索引读取失败：{self.index_path}") from error
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            raise TypeError("Session 索引结构非法")
+        return data
+
+    @staticmethod
+    def _file_name(name: str) -> str:
+        digest = sha256(name.encode("utf-8")).hexdigest()[:24]
+        return f"session-{digest}.json"
+
+    @staticmethod
+    def _write_json(path: Path, value: Any) -> None:
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+
+    def list_names(self) -> list[str]:
+        with self._thread_lock, self._file_lock:
+            return list(self._read_index()["sessions"])
+
+    def load_messages(self, name: str) -> list[dict[str, Any]]:
+        with self._thread_lock, self._file_lock:
+            index = self._read_index()
+            file_name = index["sessions"].get(name)
+            if not isinstance(file_name, str):
+                raise KeyError(f"Session 不存在：{name}")
+            try:
+                payload = json.loads((self.root / file_name).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as error:
+                raise RuntimeError(f"Session 消息读取失败：{name}") from error
+            if not isinstance(payload, dict):
+                raise TypeError(f"Session 消息结构非法：{name}")
+            return _decode_messages(payload.get("messages"))
+
+    def create(self, name: str) -> None:
+        with self._thread_lock, self._file_lock:
+            index = self._read_index()
+            if name in index["sessions"]:
+                raise ValueError(f"Session 已存在：{name}")
+            file_name = self._file_name(name)
+            now = datetime.now(UTC).isoformat()
+            self._write_json(
+                self.root / file_name,
+                {"schema_version": 1, "name": name, "messages": [], "updated_at": now},
+            )
+            index["sessions"][name] = file_name
+            self._write_json(self.index_path, index)
+
+    def save_messages(self, name: str, messages: list[dict[str, Any]]) -> None:
+        with self._thread_lock, self._file_lock:
+            index = self._read_index()
+            file_name = index["sessions"].get(name)
+            if not isinstance(file_name, str):
+                raise KeyError(f"Session 不存在：{name}")
+            self._write_json(
+                self.root / file_name,
+                {
+                    "schema_version": 1,
+                    "name": name,
+                    "messages": _json_safe(messages),
+                    "updated_at": datetime.now(UTC).isoformat(),
+                },
+            )
 
 
 class PostgresSessionRepository:
@@ -172,4 +271,3 @@ def _json_safe(value: Any) -> Any:
     if callable(model_dump):
         return _json_safe(model_dump(mode="json"))
     return str(value)
-

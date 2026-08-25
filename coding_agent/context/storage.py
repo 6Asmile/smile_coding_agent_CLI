@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from coding_agent.workspace_tools import WORKSPACE_ROOT
+from coding_agent.workspace_tools import get_workspace_root
 
 # Tool Call ID 最终会成为文件名，因此只保留安全字符。
 UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -85,7 +85,7 @@ def persist_tool_result(
     temporary_path.replace(output_path)
 
     try:
-        relative_path = output_path.relative_to(WORKSPACE_ROOT).as_posix()
+        relative_path = output_path.relative_to(get_workspace_root()).as_posix()
     except ValueError:
         # 主要用于离线测试传入临时目录；
         # 正式运行默认一定在 WORKSPACE_ROOT 下。
@@ -109,7 +109,7 @@ def write_transcript(
     active_directory = (
         transcript_directory.resolve()
         if transcript_directory is not None
-        else (WORKSPACE_ROOT / ".transcripts").resolve()
+        else (get_workspace_root() / ".transcripts").resolve()
     )
 
     active_directory.mkdir(
@@ -138,7 +138,7 @@ def write_transcript(
             transcript_file.write("\n")
 
     try:
-        display_path = transcript_path.relative_to(WORKSPACE_ROOT).as_posix()
+        display_path = transcript_path.relative_to(get_workspace_root()).as_posix()
     except ValueError:
         # 离线测试会传入系统临时目录，
         # 因此允许测试环境返回绝对路径。

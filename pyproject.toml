@@ -23,6 +23,12 @@ dependencies = [
 ]
 
 
+# 安装后可在任意项目目录直接运行 `coding-agent`。
+# CLI 会把命令启动时的当前目录作为根目录探测起点。
+[project.scripts]
+coding-agent = "coding_agent.agent_loop:main"
+
+
 # 当前项目路径包含中文。Python 3.12 在部分 Windows 区域设置下会用
 # CP936 读取 editable 安装的 .pth，因此这里采用根目录包布局，避免路径误解码。
 [build-system]

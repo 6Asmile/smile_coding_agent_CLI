@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from coding_agent.goals import GoalController
@@ -19,6 +20,8 @@ class AgentSession:
     goal_controller: GoalController
     messages: list[dict[str, Any]] = field(default_factory=list)
     on_commit: Callable[[list[dict[str, Any]]], None] | None = None
+    # 这是宿主绑定的可信元数据，不属于模型消息，也不会进入长期 Memory。
+    workspace_root: Path | None = None
 
     def prepare_turn(self, user_query: str) -> list[dict[str, Any]]:
         if not isinstance(user_query, str) or not user_query.strip():
@@ -62,25 +65,39 @@ class SessionManager:
     repository: SessionRepository | None = None
     sessions: dict[str, AgentSession] = field(default_factory=dict)
     active_name: str = "default"
+    workspace_root: Path | None = None
+    repository_namespace: str = ""
 
     def __post_init__(self) -> None:
         if not callable(self.session_factory):
             raise TypeError("session_factory 必须是可调用对象")
+        if not isinstance(self.repository_namespace, str):
+            raise TypeError("repository_namespace 必须是字符串")
+        if self.repository_namespace and SESSION_NAME_PATTERN.fullmatch(
+            self.repository_namespace
+        ) is None:
+            raise ValueError("repository_namespace 格式非法")
+        if self.workspace_root is not None:
+            self.workspace_root = Path(self.workspace_root).expanduser().resolve()
+
         if self.repository is not None:
             self.repository.initialize()
 
-        persisted_names = self.repository.list_names() if self.repository is not None else []
+        persisted_names = self._list_logical_names()
         names = list(dict.fromkeys(["default", *persisted_names, *self.sessions]))
 
         for name in names:
             if name not in self.sessions:
                 self.sessions[name] = self.session_factory()
             self._bind(name, self.sessions[name])
+            self._bind_workspace(self.sessions[name])
             if self.repository is not None and name in persisted_names:
-                self.sessions[name].messages = self.repository.load_messages(name)
+                self.sessions[name].messages = self.repository.load_messages(
+                    self._storage_name(name)
+                )
 
         if self.repository is not None and "default" not in persisted_names:
-            self.repository.create("default")
+            self.repository.create(self._storage_name("default"))
         if self.active_name not in self.sessions:
             raise ValueError("active_name 必须对应一个已存在的 Session")
 
@@ -98,7 +115,8 @@ class SessionManager:
             raise ValueError(f"Session 已存在：{name}")
         session = self.session_factory()
         if self.repository is not None:
-            self.repository.create(name)
+            self.repository.create(self._storage_name(name))
+        self._bind_workspace(session)
         self.sessions[name] = session
         self._bind(name, session)
         if switch:
@@ -119,7 +137,7 @@ class SessionManager:
         self.active.clear()
 
     def describe(self) -> list[dict[str, Any]]:
-        """返回稳定的状态摘要，不暴露消息正文。"""
+        """返回稳定的状态摘要，不暴露消息正文或 Session 内容。"""
 
         return [
             {
@@ -127,6 +145,12 @@ class SessionManager:
                 "active": name == self.active_name,
                 "message_count": len(session.messages),
                 "has_active_goal": session.goal_controller.active_goal is not None,
+                "workspace_root": str(session.workspace_root) if session.workspace_root else None,
+                # `name` 是给用户和模型看的逻辑名称；storage_name 才是
+                # Repository 中实际使用的物理名称。两者分开展示，避免
+                # 工作区命名空间看起来像另一个 Session。
+                "storage_name": self._storage_name(name),
+                "repository_namespace": self.repository_namespace or None,
             }
             for name, session in self.sessions.items()
         ]
@@ -146,6 +170,28 @@ class SessionManager:
             return
 
         session.on_commit = lambda messages, session_name=name: self.repository.save_messages(
-            session_name,
+            self._storage_name(session_name),
             messages,
         )
+
+    def _bind_workspace(self, session: AgentSession) -> None:
+        """让每个 Session 显式携带它所属的项目边界。"""
+
+        if self.workspace_root is not None:
+            session.workspace_root = self.workspace_root
+
+    def _storage_name(self, name: str) -> str:
+        if not self.repository_namespace:
+            return name
+        return f"{self.repository_namespace}--{name}"
+
+    def _list_logical_names(self) -> list[str]:
+        """只暴露当前工作区命名空间下的 Session 名称。"""
+
+        if self.repository is None:
+            return []
+        stored_names = self.repository.list_names()
+        if not self.repository_namespace:
+            return [name for name in stored_names if "--" not in name]
+        prefix = f"{self.repository_namespace}--"
+        return [name.removeprefix(prefix) for name in stored_names if name.startswith(prefix)]

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from coding_agent.context.storage import persist_tool_result
-from coding_agent.workspace_tools import WORKSPACE_ROOT
+from coding_agent.workspace_tools import get_workspace_root
 
 # 单轮所有 tool_result 的默认字符预算。
 DEFAULT_TOOL_RESULT_BATCH_CHARS = 200_000
@@ -136,7 +136,7 @@ def apply_tool_result_budget(
     active_output_directory = (
         output_directory.resolve()
         if output_directory is not None
-        else (WORKSPACE_ROOT / ".task_outputs" / "tool-results").resolve()
+        else (get_workspace_root() / ".task_outputs" / "tool-results").resolve()
     )
 
     # 只复制当前层字典。

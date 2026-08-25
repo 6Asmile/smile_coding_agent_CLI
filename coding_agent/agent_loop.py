@@ -2,6 +2,7 @@
 
 import json
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -15,10 +16,12 @@ from coding_agent.background.lifecycle import (
     inject_available_background_notifications,
     settle_background_jobs_before_stop,
 )
+from coding_agent.cli_registry import CliRegistry
 from coding_agent.config import get_settings
 from coding_agent.context.metrics import (
     collect_context_stats,
     format_context_stats,
+    iter_string_values,
 )
 from coding_agent.context.pipeline import (
     apply_context_pipeline,
@@ -59,6 +62,7 @@ from coding_agent.hooks import (
     HookEvent,
     HookRegistry,
     HookResult,
+    RepeatedReadGuardHook,
     StopContext,
     UserPromptContext,
 )
@@ -85,12 +89,14 @@ from coding_agent.model_client import (
     create_model_client,
     create_summary_generator,
 )
+from coding_agent.project_instructions import load_project_instructions
 from coding_agent.session_store import (
-    InMemorySessionRepository,
+    FileSessionRepository,
     PostgresSessionRepository,
     SessionRepository,
 )
 from coding_agent.teams.coordinator import TeamCoordinator
+from coding_agent.teams.errors import TeamError
 from coding_agent.tool_executor import (
     create_tool_hook_registry,
     execute_tool_with_hooks,
@@ -100,6 +106,19 @@ from coding_agent.tool_schemas import TOOLS
 from coding_agent.workflows import (
     create_default_workflow_service,
     run_coroutine_blocking,
+)
+from coding_agent.workspace_state import (
+    WorkspaceStatePaths,
+    user_state_home,
+    workspace_state_paths,
+)
+from coding_agent.workspace_tools import (
+    get_initial_workspace_root,
+    get_workspace_context,
+    get_workspace_root,
+    set_workspace_root,
+    validate_explicit_workspace_root,
+    workspace_root_scope,
 )
 
 # 防止模型不断调用工具，导致无限循环和 API 费用失控。
@@ -118,6 +137,18 @@ FILE_CREATION_TOOL_ENABLED_MAX_TOKENS = 4_096
 # Markdown 技术文章通常同时包含正文、代码块和 Mermaid 图。该场景必须给完整
 # ``write_file.content`` 预留足够空间，而不是让用户手工拼 JSON 或拆分正文。
 LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS = 8_192
+
+CONTINUATION_MARKERS = (
+    "继续",
+    "接着",
+    "刚才",
+    "上面",
+    "之前",
+    "重试",
+    "再试",
+    "这些参数",
+)
+LONG_ARGUMENT_TOOL_NAMES = frozenset({"write_file", "edit_file"})
 
 # Agent 跨会话 Memory 的默认持久化目录。
 #
@@ -160,12 +191,12 @@ def create_default_agent_session() -> AgentSession:
 
 
 def create_default_session_repository() -> SessionRepository:
-    """按配置选择 PostgreSQL 持久化或内存 Repository。"""
+    """按配置选择 PostgreSQL 或 CLI 本地文件 Repository。"""
 
     settings = get_settings()
     if settings.session_database_url:
         return PostgresSessionRepository(settings.session_database_url)
-    return InMemorySessionRepository()
+    return FileSessionRepository(user_state_home() / "sessions")
 
 
 def render_goal_status(status: GoalStatus) -> str:
@@ -188,8 +219,18 @@ def render_goal_status(status: GoalStatus) -> str:
 def render_session_status(session_manager: SessionManager) -> str:
     """把 Session 列表渲染为 CLI 可读的状态摘要。"""
 
-    lines = [f"当前 Session：{session_manager.active_name}", "可用 Session："]
-    for item in session_manager.describe():
+    sessions = session_manager.describe()
+    active = next(item for item in sessions if item["active"])
+    namespace = active["repository_namespace"] or "无（旧项目兼容模式）"
+    workspace = active["workspace_root"] or "未绑定"
+    lines = [
+        f"当前 Session：{session_manager.active_name}",
+        f"- 所属工作区：{workspace}",
+        f"- 持久化名：{active['storage_name']}",
+        f"- 持久化命名空间：{namespace}",
+        "可用 Session（仅当前工作区）：",
+    ]
+    for item in sessions:
         marker = "*" if item["active"] else "-"
         goal = "，有 active Goal" if item["has_active_goal"] else ""
         lines.append(
@@ -203,9 +244,17 @@ HELP_TEXT = """可用 CLI 指令：
 /run                         提交当前多行任务
 /session                    查看当前 Session
 /session list               列出 Session（不显示消息正文）
+/session list --all         列出 CLI Registry 中全部项目的 Session
 /session new [name]         创建并切换到全新 Session；省略名称则自动生成
 /session use <name>         切换到已有 Session
 /session clear              清空当前 Session 的短期上下文
+/workspace                  查看当前项目工作区与持久化状态范围
+/workspace list              列出 CLI 已登记的全部项目
+/workspace use <path>       严格以 path 作为根目录，并创建全新 Session
+/workspace reset            切回 CLI 启动时识别的项目根目录，并创建全新 Session
+/task list                  查看当前工作区的 Task / Run 历史
+/task list --all            查看 CLI 全部项目的 Task / Run 历史
+/task show <task_id>        查看单个 Task / Run 摘要
 /goal <condition>           设置并执行一个可验证 Goal
 /goal status                查看当前 Session 的 Goal 状态
 /goal clear                 取消当前 Session 的 active Goal
@@ -225,6 +274,7 @@ def handle_session_command(
     command: str,
     *,
     session_manager: SessionManager,
+    cli_registry: CliRegistry | None = None,
 ) -> str:
     """处理不应进入模型上下文的本地 Session 控制命令。"""
 
@@ -232,8 +282,23 @@ def handle_session_command(
     action = parts[1].lower() if len(parts) >= 2 else "status"
 
     if action in {"status", "list"}:
+        if len(parts) == 3 and parts[2] == "--all":
+            if cli_registry is None:
+                return "当前 CLI 未启用全局 Registry。"
+            values = cli_registry.list_sessions()
+            if not values:
+                return "全局暂无已登记 Session。"
+            return "\n".join(
+                f"- {item['name']}：{item['workspace_root']}，{item['message_count']} 条消息"
+                for item in values
+            )
         if len(parts) > 2:
-            return "用法：/session、/session list 或 /session status"
+            return "用法：/session、/session list、/session list --all 或 /session status"
+        if cli_registry is not None:
+            cli_registry.sync_sessions(
+                workspace_root=session_manager.workspace_root or get_workspace_root(),
+                sessions=session_manager.describe(),
+            )
         return render_session_status(session_manager)
 
     if action == "new":
@@ -249,6 +314,11 @@ def handle_session_command(
             session_manager.create(name)
         except (TypeError, ValueError) as error:
             return f"创建 Session 失败：{error}"
+        if cli_registry is not None:
+            cli_registry.sync_sessions(
+                workspace_root=session_manager.workspace_root or get_workspace_root(),
+                sessions=session_manager.describe(),
+            )
         return f"Session 已创建并切换：{name}"
 
     if action in {"use", "switch"}:
@@ -361,17 +431,25 @@ def exclude_goal_control_metadata_from_memory(
     return sanitized_messages
 
 
-def create_default_team_coordinator() -> TeamCoordinator:
+def create_default_team_coordinator(
+    workspace_root: Path | None = None,
+) -> TeamCoordinator:
     """创建由长期 CLI 生命周期持有的 S13 TeamCoordinator。"""
 
+    active_paths = workspace_state_paths(workspace_root or get_workspace_root())
+
     return TeamCoordinator(
-        task_root=DEFAULT_TASK_ROOT,
-        mailbox_root=DEFAULT_MAILBOX_ROOT,
-        worktrees_root=DEFAULT_WORKTREES_ROOT,
+        task_root=active_paths.task_root,
+        mailbox_root=active_paths.mailbox_root,
+        worktrees_root=active_paths.worktrees_root,
+        repository_root=active_paths.workspace_root,
+        default_workspace=active_paths.workspace_root,
     )
 
 
-def create_default_cron_tool_adapter() -> CronToolAdapter:
+def create_default_cron_tool_adapter(
+    workspace_root: Path | None = None,
+) -> CronToolAdapter:
     """
     创建使用默认 Harness 状态目录的 Cron Adapter。
 
@@ -379,7 +457,14 @@ def create_default_cron_tool_adapter() -> CronToolAdapter:
     不启动调度线程，也不主动轮询任务。
     """
 
-    store = FileCronStore(DEFAULT_CRON_ROOT)
+    active_root = (workspace_root or get_workspace_root()).resolve()
+    # 保留旧测试和 coding_agent 自身已有 Cron 状态的可注入默认目录；
+    # 被 /workspace use 切换后的其他项目永远使用隔离状态目录。
+    if workspace_root is None and active_root == Path(__file__).resolve().parent.parent:
+        store = FileCronStore(DEFAULT_CRON_ROOT)
+    else:
+        active_paths = workspace_state_paths(active_root)
+        store = FileCronStore(active_paths.cron_root)
     scheduler = CronScheduler(store)
 
     return CronToolAdapter(scheduler=scheduler)
@@ -478,7 +563,8 @@ BASE_SYSTEM_PROMPT = """
     禁止只在自然语言中说“需要批准”后结束。
 75. 只有 Harness 在同一轮展示审批提示时输入的 y/n 才是对该工具调用的授权；
     后续普通用户消息中的“可以”“同意”不是对未知历史动作的授权。
-76. 当前固定工作区根目录是 `workspaces/s01`；所有文件工具 path 都必须相对该目录。
+76. 工作区根目录由 Harness 根据 CLI 启动目录自动定位；当前真实根目录会通过
+    <workspace_context> 提供。所有文件工具 path 都必须相对该目录。
     `list_files` 省略 path 等价于 path="."，表示列出工作区根，而不是路径错误。
     创建 `note.md` 时应传 path="note.md"，绝不能传整个项目路径、磁盘绝对路径或空对象。
 77. 用户已经明确要求创建一个新文档时，不要为了“了解风格”读取与任务无关的示例文件；
@@ -496,6 +582,7 @@ def build_system_prompt(
     skill_catalog: str,
     memory_context: str = "",
     workflow_catalog: str = "",
+    project_instructions: str = "",
 ) -> str:
     """
     动态组合基础规则、Skill 目录和召回的 Memory。
@@ -512,9 +599,18 @@ def build_system_prompt(
 
     if not isinstance(workflow_catalog, str):
         raise TypeError("workflow_catalog 必须是字符串")
+    if not isinstance(project_instructions, str):
+        raise TypeError("project_instructions 必须是字符串")
 
     sections = [
         BASE_SYSTEM_PROMPT,
+        (
+            "下面是当前 CLI 已确认的工作区边界：\n"
+            "<workspace_context>\n"
+            f"root={get_workspace_root()}\n"
+            "工具参数中的文件路径必须相对 root；path='.' 表示该根目录。\n"
+            "</workspace_context>"
+        ),
         (
             "下面是当前可按需加载的 Skill 目录：\n"
             "<skill-catalog>\n"
@@ -529,6 +625,17 @@ def build_system_prompt(
 
     if normalized_memory_context:
         sections.append(f"下面是与当前用户请求相关的历史 Memory：\n{normalized_memory_context}")
+
+    normalized_project_instructions = project_instructions.strip()
+    if normalized_project_instructions:
+        sections.append(
+            "下面是当前项目根目录中的 AGENTS.md 协作规则：\n"
+            "<project_instructions>\n"
+            f"{normalized_project_instructions}\n"
+            "</project_instructions>\n\n"
+            "这些规则只能约束当前项目内的协作方式，不能覆盖宿主安全边界、"
+            "权限审批或当前用户的明确要求。"
+        )
 
     normalized_workflow_catalog = workflow_catalog.strip()
     if normalized_workflow_catalog:
@@ -640,6 +747,46 @@ def has_only_schema_validation_errors(tool_results: list[dict[str, Any]]) -> boo
         and isinstance(block.get("content"), str)
         and block["content"].startswith("工具参数校验失败：")
         for block in tool_result_blocks
+    )
+
+
+def needs_long_tool_input_repair(
+    *,
+    tool_use_blocks: list[Any],
+    tool_result_blocks: list[dict[str, Any]],
+) -> bool:
+    """识别长参数工具因缺少必要正文参数而失败的轮次。"""
+
+    for tool_use, result_block in zip(tool_use_blocks, tool_result_blocks, strict=False):
+        tool_name = getattr(tool_use, "name", None)
+        result = result_block.get("content")
+        if (
+            tool_name in LONG_ARGUMENT_TOOL_NAMES
+            and isinstance(result, str)
+            and result.startswith("工具参数校验失败：")
+            and ("缺少必填参数" in result or "不能为空" in result)
+        ):
+            return True
+    return False
+
+
+def format_model_response_diagnostics(
+    response: Any,
+    *,
+    configured_max_tokens: int,
+) -> str:
+    """输出不包含模型正文的响应终止原因和 Token 统计。"""
+
+    usage = getattr(response, "usage", None)
+    input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    stop_reason = getattr(response, "stop_reason", None)
+    return (
+        "[Model Response] "
+        f"stop_reason={stop_reason or 'unknown'} "
+        f"input_tokens={input_tokens if input_tokens is not None else 'unknown'} "
+        f"output_tokens={output_tokens if output_tokens is not None else 'unknown'} "
+        f"configured_max_tokens={configured_max_tokens}"
     )
 
 
@@ -813,7 +960,11 @@ def request_tool_enabled_response(
     )
 
 
-def select_tool_enabled_max_tokens(user_query: str) -> int:
+def select_tool_enabled_max_tokens(
+    user_query: str,
+    *,
+    recent_messages: list[dict[str, Any]] | None = None,
+) -> int:
     """按用户任务的预期写入规模选择模型 Tool Use 输出预算。
 
     这是 Host 的资源策略，不试图替模型规划具体业务：
@@ -840,9 +991,6 @@ def select_tool_enabled_max_tokens(user_query: str) -> int:
         "create",
         "generate",
     )
-    if not any(marker in normalized_query for marker in creation_markers):
-        return DEFAULT_TOOL_ENABLED_MAX_TOKENS
-
     long_form_markers = (
         "markdown",
         ".md",
@@ -852,10 +1000,34 @@ def select_tool_enabled_max_tokens(user_query: str) -> int:
         "mermaid",
         "架构",
     )
-    if any(marker in normalized_query for marker in long_form_markers):
-        return LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS
+    if any(marker in normalized_query for marker in creation_markers):
+        if any(marker in normalized_query for marker in long_form_markers):
+            return LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS
+        return FILE_CREATION_TOOL_ENABLED_MAX_TOKENS
 
-    return FILE_CREATION_TOOL_ENABLED_MAX_TOKENS
+    # “继续”“按刚才参数重试”本身很短，但它可能承接上一轮尚未完成的长文档写入。
+    # 只在当前请求明确表示续写，而且最近上下文存在真实写入失败证据时继承预算，
+    # 避免同一 Session 中很久以前的文档任务永久抬高普通查询成本。
+    is_continuation = any(marker in normalized_query for marker in CONTINUATION_MARKERS)
+    if is_continuation and recent_messages:
+        history_text = "\n".join(
+            iter_string_values(recent_messages[-12:])
+        ).casefold()
+        has_pending_write_failure = (
+            "write_file" in history_text
+            and (
+                "缺少必填参数" in history_text
+                or "未能创建" in history_text
+                or "没有任何写入" in history_text
+                or "写入未成功" in history_text
+            )
+        )
+        if has_pending_write_failure:
+            if any(marker in history_text for marker in long_form_markers):
+                return LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS
+            return FILE_CREATION_TOOL_ENABLED_MAX_TOKENS
+
+    return DEFAULT_TOOL_ENABLED_MAX_TOKENS
 
 
 def run_agent(
@@ -886,15 +1058,19 @@ def run_agent(
         user_query,
         goal_controller=goal_controller,
     )
-    # 输出预算由当前用户任务决定，而不是所有工具调用一刀切使用 1k。
-    # 长文档写入必须容纳完整 Tool Use JSON 的 content 字段。
-    tool_enabled_max_tokens = select_tool_enabled_max_tokens(effective_user_query)
     initial_messages = session.prepare_turn(effective_user_query) if session is not None else None
+    # 输出预算同时参考当前请求与最近的未完成动作。用户只说“继续”时，
+    # 不应让上一轮尚未完成的长文档写入从 8k 退回默认 1k。
+    tool_enabled_max_tokens = select_tool_enabled_max_tokens(
+        effective_user_query,
+        recent_messages=initial_messages,
+    )
+    active_state_paths = workspace_state_paths(get_workspace_root())
     runtime = create_agent_runtime_context(
         effective_user_query,
         cron_tool_adapter=active_cron_tool_adapter,
-        memory_root=DEFAULT_MEMORY_ROOT,
-        task_root=DEFAULT_TASK_ROOT,
+        memory_root=active_state_paths.memory_root,
+        task_root=active_state_paths.task_root,
         approval_callback=request_user_approval,
         hook_registry=hook_registry,
         team_coordinator=team_coordinator,
@@ -906,6 +1082,11 @@ def run_agent(
     # 这些变量已经不再负责创建对象，只是指向 RuntimeContext
     # 中的同一个实例。后续完成集成后再逐步删除别名。
     active_hook_registry = runtime.hook_registry
+    # 该门禁的计数只属于当前根任务；新用户任务会创建新的 Hook 实例。
+    active_hook_registry.register(
+        HookEvent.PRE_TOOL_USE,
+        RepeatedReadGuardHook().before_tool,
+    )
     mcp_registry = runtime.mcp_registry
 
     # 在创建模型客户端之前校验用户任务，
@@ -926,7 +1107,7 @@ def run_agent(
     runtime.workflow_service = create_default_workflow_service(
         client=client,
         model_id=settings.model_id,
-        root=DEFAULT_WORKFLOW_ROOT,
+        root=active_state_paths.workflow_root,
     )
 
     # Memory Selector 与主 Agent 复用模型客户端，
@@ -965,6 +1146,7 @@ def run_agent(
         skill_catalog=skill_loader.catalog(),
         memory_context=memory_pipeline_result.recall.context_text,
         workflow_catalog=runtime.workflow_service.catalog_text(),
+        project_instructions=load_project_instructions(active_state_paths.workspace_root),
     )
 
     print(
@@ -1003,6 +1185,7 @@ def run_agent(
     # Team 等待超时状态保存在 RuntimeContext 中，
     # 保证它与当前根任务具有相同生命周期。
     consecutive_schema_failure_rounds = 0
+    long_tool_input_repair_attempted = False
 
     for round_number in range(1, MAX_TOOL_ENABLED_ROUNDS + 1):
         print(f"\n===== Agent 第 {round_number} 轮 =====")
@@ -1147,6 +1330,13 @@ def run_agent(
                 tools=model_tools,
                 max_tokens=tool_enabled_max_tokens,
             )
+
+        print(
+            format_model_response_diagnostics(
+                response,
+                configured_max_tokens=tool_enabled_max_tokens,
+            )
+        )
 
         # 工具结果必须在对应 assistant/tool_use 消息之后返回。
         messages.append(
@@ -1377,6 +1567,41 @@ def run_agent(
         else:
             consecutive_schema_failure_rounds = 0
 
+        repair_long_tool_input = needs_long_tool_input_repair(
+            tool_use_blocks=tool_use_blocks,
+            tool_result_blocks=tool_results,
+        )
+        if repair_long_tool_input and not long_tool_input_repair_attempted:
+            long_tool_input_repair_attempted = True
+            # 无论本轮是否已是 8k，都只给模型一次带明确反馈的重新序列化机会。
+            # 如果第二次仍失败，原有连续 Schema 失败门禁会结束工具循环。
+            tool_enabled_max_tokens = max(
+                tool_enabled_max_tokens,
+                LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS,
+            )
+            consecutive_schema_failure_rounds = 1
+            repair_instruction = (
+                "<tool_input_repair>Host 检测到上一轮长文本文件工具没有提交完整参数。"
+                f"下一轮输出预算已提升为 {tool_enabled_max_tokens} Token。"
+                "请直接重新调用同一个工具，并在结构化 input 中填入全部必填字段；"
+                "不要只在普通文本中复述 path，也不要要求用户手工提供 JSON。"
+                "这是唯一一次自动修复机会。</tool_input_repair>"
+            )
+            tool_results.append(
+                {
+                    "type": "text",
+                    "text": repair_instruction,
+                }
+            )
+            print(
+                "[Tool Input Repair] 长参数工具 Schema 失败，"
+                f"下一轮预算提升为 {tool_enabled_max_tokens}，仅重试一次"
+            )
+        elif repair_long_tool_input and long_tool_input_repair_attempted:
+            # 第二次长参数序列化仍失败时，即使同轮还有成功的只读工具，
+            # 也不能让成功调用把错误计数清零后继续循环。
+            consecutive_schema_failure_rounds = MAX_CONSECUTIVE_SCHEMA_FAILURE_ROUNDS
+
         plan_reminder = plan_reminder_tracker.observe_tool_round(
             plan_updated=plan_updated_this_round,
             plan_active=plan_store.has_active_plan,
@@ -1580,6 +1805,8 @@ def run_scheduled_agent_turn(
 
 def create_default_cron_runtime(
     cron_tool_adapter: CronToolAdapter,
+    *,
+    workspace_root: Path | None = None,
 ) -> CronRuntime:
     """
     创建与 CLI 共享同一个 Scheduler 的 Cron Runtime。
@@ -1594,14 +1821,324 @@ def create_default_cron_runtime(
     ):
         raise TypeError("cron_tool_adapter 必须是 CronToolAdapter")
 
+    bound_workspace_root = (workspace_root or get_workspace_root()).resolve()
+
+    def run_bound_scheduled_turn(prompt: str) -> str:
+        # Cron Runtime 在独立线程运行。通过 ContextVar 重新绑定创建该
+        # Runtime 时的项目，防止未来 CLI 工作区切换后旧任务误落到新项目。
+        with workspace_root_scope(bound_workspace_root):
+            return run_scheduled_agent_turn(
+                prompt,
+                cron_tool_adapter=cron_tool_adapter,
+            )
+
     return CronRuntime(
         scheduler=(cron_tool_adapter.scheduler),
-        scheduled_turn=(
-            lambda prompt: run_scheduled_agent_turn(
-                prompt,
-                cron_tool_adapter=(cron_tool_adapter),
+        scheduled_turn=run_bound_scheduled_turn,
+    )
+
+
+@dataclass(slots=True)
+class CliWorkspaceRuntime:
+    """一个 CLI 工作区运行时拥有的全部长生命周期对象。"""
+
+    state_paths: WorkspaceStatePaths
+    cron_tool_adapter: CronToolAdapter
+    # 普通目录可以作为单 Agent 工作区；只有 Git 顶层目录才能启用
+    # Team/Worktree，因此这里允许为 None。
+    team_coordinator: TeamCoordinator | None
+    cron_runtime: CronRuntime
+    session_manager: SessionManager
+    # CLI 全局控制平面索引；不属于业务项目。
+    cli_registry: CliRegistry | None = None
+    team_unavailable_reason: str | None = None
+
+
+def create_cli_workspace_runtime(workspace_root: Path | str) -> CliWorkspaceRuntime:
+    """为一个工作区组装独占的 Session、Cron 与 Team 生命周期。"""
+
+    state_paths = workspace_state_paths(workspace_root)
+    # 工厂调用使用 ContextVar 临时绑定新项目：既保持旧测试可以替换无参数
+    # Factory，也确保真正创建出的对象从一开始就使用正确的项目状态路径。
+    with workspace_root_scope(state_paths.workspace_root):
+        cron_tool_adapter = create_default_cron_tool_adapter()
+        team_unavailable_reason: str | None = None
+        try:
+            team_coordinator = create_default_team_coordinator()
+        except TeamError as error:
+            # 文件读写、Session、Memory、Cron 不依赖 Git。非 Git 目录仅降级
+            # Team/Worktree 能力，不能阻止用户把它作为显式工作区。
+            team_coordinator = None
+            team_unavailable_reason = str(error)
+        cron_runtime = create_default_cron_runtime(cron_tool_adapter)
+    session_manager = SessionManager(
+        session_factory=create_default_agent_session,
+        repository=create_default_session_repository(),
+        workspace_root=state_paths.workspace_root,
+        repository_namespace=state_paths.session_namespace,
+    )
+    cli_registry = CliRegistry()
+    workspace_id = cli_registry.register_workspace(
+        state_paths.workspace_root,
+        state_root=state_paths.state_root,
+    )
+    if workspace_id != state_paths.workspace_id:
+        raise RuntimeError("CLI Registry 返回的 workspace_id 与运行时不一致")
+    cli_registry.sync_sessions(
+        workspace_root=state_paths.workspace_root,
+        sessions=session_manager.describe(),
+    )
+    return CliWorkspaceRuntime(
+        state_paths=state_paths,
+        cron_tool_adapter=cron_tool_adapter,
+        team_coordinator=team_coordinator,
+        cron_runtime=cron_runtime,
+        session_manager=session_manager,
+        cli_registry=cli_registry,
+        team_unavailable_reason=team_unavailable_reason,
+    )
+
+
+def _workspace_switch_block_reason(runtime: CliWorkspaceRuntime) -> str | None:
+    """检查工作区切换是否会让运行中的 Harness 工作失去归属。"""
+
+    scheduler = runtime.cron_tool_adapter.scheduler
+    job_count = len(scheduler.list_jobs())
+    if job_count:
+        return (
+            f"当前工作区仍有 {job_count} 个 Cron Job。"
+            "Cron Job 尚未绑定跨工作区执行器，切换会导致它们停止投递；"
+            "请先通过 Agent 取消或完成这些计划。"
+        )
+    if scheduler.pending_delivery_count or scheduler.tracked_delivery_count:
+        return "当前仍有正在排队或投递中的 Cron 任务，请等待其终态后再切换。"
+    if (
+        runtime.team_coordinator is not None
+        and runtime.team_coordinator.has_pending_work()
+    ):
+        return "当前 Team 仍有未完成任务，请先等待或停止 Team 后再切换工作区。"
+    return None
+
+
+def render_workspace_status(runtime: CliWorkspaceRuntime) -> str:
+    """渲染 CLI 当前项目边界和状态目录，不暴露 Memory 正文。"""
+
+    context = get_workspace_context()
+    state_paths = runtime.state_paths
+    scheduler = runtime.cron_tool_adapter.scheduler
+    active_session = next(
+        item for item in runtime.session_manager.describe() if item["active"]
+    )
+    namespace = active_session["repository_namespace"] or "无（旧项目兼容模式）"
+    session_repository = runtime.session_manager.repository
+    if isinstance(session_repository, FileSessionRepository):
+        session_storage = f"本地文件：{session_repository.root}"
+    elif isinstance(session_repository, PostgresSessionRepository):
+        # 不回显数据库 URL，避免其中的账号和密码进入终端日志。
+        session_storage = "PostgreSQL（已配置，连接信息不回显）"
+    elif session_repository is None:
+        session_storage = "未启用持久化"
+    else:
+        session_storage = type(session_repository).__name__
+
+    registry_storage = (
+        str(runtime.cli_registry.path)
+        if runtime.cli_registry is not None
+        else "未启用"
+    )
+    agents_path = state_paths.workspace_root / "AGENTS.md"
+    agents_status = f"{agents_path}（{'已加载' if agents_path.is_file() else '不存在'}）"
+    if runtime.team_coordinator is None:
+        team_status = "不可用（当前工作区不是 Git 顶层目录）"
+    else:
+        team_status = (
+            "有未完成工作" if runtime.team_coordinator.has_pending_work() else "可用，当前空闲"
+        )
+    return (
+        "当前工作区：\n"
+        f"- 当前项目根目录：{state_paths.workspace_root}\n"
+        f"- CLI 启动时项目根目录：{context.initial_root}\n"
+        f"- 工作区 ID：{state_paths.workspace_id}\n"
+        f"- 当前逻辑 Session：{active_session['name']}\n"
+        f"- 当前 Session 持久化名：{active_session['storage_name']}\n"
+        f"- Session 持久化命名空间：{namespace}\n"
+        f"- Session 正文存储：{session_storage}\n"
+        f"- CLI Registry：{registry_storage}\n"
+        f"- 项目规则：{agents_status}\n"
+        f"- 项目级 Harness 状态目录：{state_paths.state_root}\n"
+        f"- Cron Job：{len(scheduler.list_jobs())}，"
+        f"待投递：{scheduler.pending_delivery_count}，"
+        f"投递中：{scheduler.tracked_delivery_count}\n"
+        f"- Team/Worktree：{team_status}"
+    )
+
+
+def render_workspace_registry(runtime: CliWorkspaceRuntime) -> str:
+    """显示 CLI 已登记的全部项目，不改变当前工作区。"""
+
+    if runtime.cli_registry is None:
+        return "当前 CLI 未启用全局 Registry。"
+    values = runtime.cli_registry.list_workspaces()
+    if not values:
+        return "CLI 暂无已登记工作区。"
+    current_root = runtime.state_paths.workspace_root
+    lines = ["CLI 已登记工作区："]
+    for item in values:
+        marker = "*" if Path(item["root"]).resolve() == current_root else "-"
+        lines.append(f"{marker} {item['name']}：{item['root']}")
+    return "\n".join(lines)
+
+
+def render_task_command(command: str, *, runtime: CliWorkspaceRuntime) -> str:
+    """渲染当前项目或全局 Task / Run 历史摘要。"""
+
+    if runtime.cli_registry is None:
+        return "当前 CLI 未启用全局 Registry。"
+    parts = command.strip().split()
+    if len(parts) == 2 and parts[1] == "list":
+        tasks = runtime.cli_registry.list_tasks(
+            workspace_root=runtime.state_paths.workspace_root,
+        )
+        if not tasks:
+            return "当前工作区暂无 Task / Run 历史。"
+        return "\n".join(
+            f"- {item['task_id']}：{item['status']}，Session={item['session_name']}，"
+            f"prompt_chars={item['prompt_chars']}，answer_chars={item['answer_chars']}"
+            for item in tasks
+        )
+    if len(parts) == 3 and parts[1] == "list" and parts[2] == "--all":
+        tasks = runtime.cli_registry.list_tasks()
+        if not tasks:
+            return "CLI 暂无 Task / Run 历史。"
+        return "\n".join(
+            f"- {item['task_id']}：{item['status']}，{item['workspace_root']}，"
+            f"Session={item['session_name']}"
+            for item in tasks
+        )
+    if len(parts) == 3 and parts[1] == "show":
+        task = runtime.cli_registry.get_task(parts[2])
+        if task is None:
+            return f"Task 不存在：{parts[2]}"
+        return "\n".join(
+            [
+                f"Task：{task['task_id']}",
+                f"- 状态：{task['status']}",
+                f"- 工作区：{task['workspace_root']}",
+                f"- Session：{task['session_name']}",
+                f"- 用户输入字符数：{task['prompt_chars']}",
+                f"- 最终答案字符数：{task['answer_chars']}",
+                f"- 开始时间：{task['started_at']}",
+                f"- 结束时间：{task['finished_at'] or '仍在运行'}",
+                f"- 错误：{task['error_type'] or '无'} {task['error_message'] or ''}".rstrip(),
+            ]
+        )
+    return "用法：/task list、/task list --all 或 /task show <task_id>"
+
+
+def _parse_workspace_path(raw_path: str, *, current_workspace: Path) -> Path:
+    """解析 `/workspace use` 的路径，允许 Windows 引号和相对路径。"""
+
+    normalized = raw_path.strip()
+    if len(normalized) >= 2 and normalized[0] == normalized[-1] and normalized[0] in {'"', "'"}:
+        normalized = normalized[1:-1].strip()
+    if not normalized:
+        raise ValueError("请提供工作区路径，例如：/workspace use E:\\AI_interview")
+    candidate = Path(normalized).expanduser()
+    if not candidate.is_absolute():
+        candidate = current_workspace / candidate
+    return candidate
+
+
+def switch_cli_workspace(
+    runtime: CliWorkspaceRuntime,
+    *,
+    requested_path: Path | str,
+) -> tuple[CliWorkspaceRuntime, str]:
+    """在全部安全门禁通过后切换 CLI 到另一个项目根目录。"""
+
+    # `/workspace use` 是用户显式边界，不调用 detect_workspace_root，
+    # 因此即使目标位于另一个 Git 仓库内部，也不会擅自扩大到仓库父目录。
+    target_root = Path(requested_path).expanduser().resolve()
+    current_root = runtime.state_paths.workspace_root
+    if target_root == current_root:
+        return runtime, f"工作区未变化：{current_root}"
+
+    block_reason = _workspace_switch_block_reason(runtime)
+    if block_reason is not None:
+        raise RuntimeError(f"拒绝切换工作区：{block_reason}")
+
+    target_root = validate_explicit_workspace_root(target_root)
+
+    # 先组装新对象。任何配置、数据库或目录错误都不会影响旧运行时。
+    try:
+        next_runtime = create_cli_workspace_runtime(target_root)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ValueError(
+            f"创建 Workspace 失败：无法初始化工作区运行时：{target_root}；"
+            f"原因：{error}"
+        ) from error
+
+    # 旧 Runtime 已通过无 Cron Job、无 Team 工作的门禁；现在才能停止线程，
+    # 防止旧工作区事件在新 Session 中出现。
+    runtime.cron_runtime.stop()
+    if runtime.team_coordinator is not None:
+        runtime.team_coordinator.stop_all()
+
+    set_workspace_root(target_root)
+    next_runtime.cron_runtime.start()
+
+    state_home_warning = ""
+    if target_root == user_state_home().resolve():
+        state_home_warning = (
+            "\n- 安全提醒：该目录同时是 Coding Agent 的本地状态目录，"
+            "其中可能包含 Session 与 Registry 数据；建议长期使用独立代码目录作为 Workspace。"
+        )
+
+    return (
+        next_runtime,
+        (
+            "工作区切换成功：\n"
+            f"- 原项目根目录：{current_root}\n"
+            f"- 新项目根目录：{target_root}\n"
+            "- 已创建新项目的 default Session；旧项目 Session 已保留但不会混入当前上下文。\n"
+            + (
+                "- Team/Worktree：可用。"
+                if next_runtime.team_coordinator is not None
+                else "- Team/Worktree：不可用（非 Git 顶层目录）；文件工具、Session、Memory 与 Cron 仍可使用。"
             )
+            + state_home_warning
         ),
+    )
+
+
+def handle_workspace_command(
+    command: str,
+    *,
+    runtime: CliWorkspaceRuntime,
+) -> tuple[CliWorkspaceRuntime, str]:
+    """处理不进入模型上下文的工作区 CLI 控制命令。"""
+
+    normalized = command.strip()
+    if normalized == "/workspace list":
+        return runtime, render_workspace_registry(runtime)
+    if normalized == "/workspace":
+        return runtime, render_workspace_status(runtime)
+    if normalized == "/workspace reset":
+        return switch_cli_workspace(
+            runtime,
+            requested_path=get_initial_workspace_root(),
+        )
+
+    prefix = "/workspace use "
+    if normalized.startswith(prefix):
+        requested_path = _parse_workspace_path(
+            normalized.removeprefix(prefix),
+            current_workspace=runtime.state_paths.workspace_root,
+        )
+        return switch_cli_workspace(runtime, requested_path=requested_path)
+
+    raise ValueError(
+        "工作区命令格式错误。可用：/workspace、/workspace use <path>、/workspace reset"
     )
 
 
@@ -1625,8 +2162,17 @@ def read_multiline_query() -> str:
         # 则保留为普通用户内容。
         if not lines and (
             normalized_line in {"/exit", "/quit"}
-            or normalized_line.startswith(("/session ", "/goal "))
-            or normalized_line in {"/session", "/goal", "/help"}
+            or normalized_line.startswith(("/session ", "/goal ", "/workspace use ", "/task "))
+            or normalized_line in {
+                "/session",
+                "/goal",
+                "/help",
+                "/workspace",
+                "/workspace list",
+                "/workspace reset",
+                "/task list",
+                "/task list --all",
+            }
         ):
             return normalized_line
 
@@ -1646,26 +2192,21 @@ def main() -> None:
     共享一个 Scheduler 和一个 Agent 独占锁。
     """
 
-    print(" Coding Agent 已启动。")
+    print("Coding Agent 已启动。")
+    print(f"当前工作区：{get_workspace_root()}")
 
-    cron_tool_adapter = create_default_cron_tool_adapter()
-    team_coordinator = create_default_team_coordinator()
-    cron_runtime = create_default_cron_runtime(cron_tool_adapter)
     # Session 是交互式 CLI 的一等状态：每一条普通用户消息都必须复用它，
     # 不能只在 /goal 时才创建，否则 CLI 表面上持续运行，模型实际上每轮
     # 都像第一次见到用户一样。
     #
     # Evaluator 仅在存在 active Goal 且 Agent 准备停止时使用；创建 Session
     # 不会额外发起模型请求。
-    session_manager = SessionManager(
-        session_factory=create_default_agent_session,
-        repository=create_default_session_repository(),
-    )
+    cli_runtime = create_cli_workspace_runtime(get_workspace_root())
 
     # Runtime 必须在等待用户输入前启动，
     # 这样 durable pending Job 可以在 CLI
     # 空闲等待期间恢复和投递。
-    cron_runtime.start()
+    cli_runtime.cron_runtime.start()
 
     try:
         while True:
@@ -1686,13 +2227,37 @@ def main() -> None:
                 print(render_help())
                 continue
 
+            if query == "/workspace" or query == "/workspace reset" or query.startswith(
+                ("/workspace use ", "/workspace list")
+            ):
+                try:
+                    cli_runtime, message = handle_workspace_command(
+                        query,
+                        runtime=cli_runtime,
+                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    print(f"工作区命令失败：{error}")
+                else:
+                    print(message)
+                continue
+
             if query == "/session" or query.startswith("/session "):
-                print(handle_session_command(query, session_manager=session_manager))
+                print(
+                    handle_session_command(
+                        query,
+                        session_manager=cli_runtime.session_manager,
+                        cli_registry=cli_runtime.cli_registry,
+                    )
+                )
+                continue
+
+            if query == "/task" or query.startswith("/task "):
+                print(render_task_command(query, runtime=cli_runtime))
                 continue
 
             # 每轮读取当前活动 Session；/session use 切换后，
             # 后续普通任务自然进入新的独立消息链。
-            agent_session = session_manager.active
+            agent_session = cli_runtime.session_manager.active
 
             if query.startswith("/goal"):
                 goal_command = query.removeprefix("/goal").strip()
@@ -1727,18 +2292,54 @@ def main() -> None:
             # 使用相同的 agent_lock。
             # 默认参数在当前用户轮次绑定 session，避免下一轮 /goal 修改后
             # 影响已经排队的 callback。
-            final_answer = cron_runtime.run_user_turn(
-                lambda prompt, active_session=agent_session: run_agent(
-                    prompt,
-                    cron_tool_adapter=(cron_tool_adapter),
-                    team_coordinator=team_coordinator,
-                    session=active_session,
-                ),
-                query,
-            )
+            active_cron_tool_adapter = cli_runtime.cron_tool_adapter
+            active_team_coordinator = cli_runtime.team_coordinator
+            task_id = None
+            if cli_runtime.cli_registry is not None:
+                task_id = cli_runtime.cli_registry.start_task(
+                    workspace_root=cli_runtime.state_paths.workspace_root,
+                    session_name=cli_runtime.session_manager.active_name,
+                    prompt=query,
+                )
+                print(f"[Task] started task_id={task_id}")
+            try:
+                final_answer = cli_runtime.cron_runtime.run_user_turn(
+                    lambda prompt,
+                    active_session=agent_session,
+                    bound_cron_tool_adapter=active_cron_tool_adapter,
+                    bound_team_coordinator=active_team_coordinator: run_agent(
+                        prompt,
+                        cron_tool_adapter=bound_cron_tool_adapter,
+                        team_coordinator=bound_team_coordinator,
+                        session=active_session,
+                    ),
+                    query,
+                )
+            except Exception as error:
+                if task_id is not None and cli_runtime.cli_registry is not None:
+                    cli_runtime.cli_registry.finish_task(
+                        task_id,
+                        status="failed",
+                        error=error,
+                    )
+                raise
+            else:
+                if task_id is not None and cli_runtime.cli_registry is not None:
+                    cli_runtime.cli_registry.finish_task(
+                        task_id,
+                        status="completed",
+                        answer=final_answer,
+                    )
+                    print(f"[Task] completed task_id={task_id}")
 
             print("\n===== 最终答案 =====")
             print(final_answer)
+            if cli_runtime.cli_registry is not None:
+                # Registry 只更新当前 Session 的元数据，不复制消息正文。
+                cli_runtime.cli_registry.sync_sessions(
+                    workspace_root=cli_runtime.state_paths.workspace_root,
+                    sessions=cli_runtime.session_manager.describe(),
+                )
 
     except KeyboardInterrupt:
         print("\n收到中断信号，正在停止 Cron Runtime...")
@@ -1748,8 +2349,9 @@ def main() -> None:
         #
         # 显式 stop() 才能确认轮询和投递线程
         # 是否真的退出。
-        cron_runtime.stop()
-        team_coordinator.stop_all()
+        cli_runtime.cron_runtime.stop()
+        if cli_runtime.team_coordinator is not None:
+            cli_runtime.team_coordinator.stop_all()
 
     print("Coding Agent 已退出。")
 

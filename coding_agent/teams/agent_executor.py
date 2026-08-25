@@ -19,7 +19,7 @@ from coding_agent.teams.protocols import (
 from coding_agent.teams.worker_loop import TeammateExecutionResult, TeammateWorkItem
 from coding_agent.tool_executor import create_tool_hook_registry, execute_tool_with_hooks
 from coding_agent.tool_schemas import TEAMMATE_TOOLS
-from coding_agent.workspace_tools import WORKSPACE_ROOT
+from coding_agent.workspace_tools import get_workspace_root
 
 TEAMMATE_MAX_ROUNDS = 8
 TEAMMATE_MAX_TOKENS = 1024
@@ -111,7 +111,7 @@ class TeammateAgentExecutor:
             return None
         return self._task_service.resolve_task_workspace(
             work_item.task,
-            default_workspace=WORKSPACE_ROOT,
+            default_workspace=get_workspace_root(),
         )
 
     def _execute_team_tool(

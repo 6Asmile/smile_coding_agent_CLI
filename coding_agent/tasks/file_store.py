@@ -72,22 +72,26 @@ class FileTaskStore:
     def load(self, task_id: object) -> TaskRecord:
         """读取并严格校验一条任务。"""
 
-        path = self._path_for(task_id)
-        try:
-            raw_text = path.read_text(encoding="utf-8")
-        except FileNotFoundError as error:
-            raise TaskNotFoundError(f"任务不存在：{task_id}") from error
-        try:
-            payload = json.loads(raw_text)
-        except json.JSONDecodeError as error:
-            raise TaskValidationError(f"任务文件不是合法 JSON：{path.name}") from error
+        # 同一进程内，replace() 写入和 read_text() 也必须共用这把锁。
+        # Windows 对正在替换的文件可能短暂返回 PermissionError；没有读锁时，
+        # Team Worker 与 Lead 的状态轮询会把这种瞬时竞争误报为任务失败。
+        with self._lock:
+            path = self._path_for(task_id)
+            try:
+                raw_text = path.read_text(encoding="utf-8")
+            except FileNotFoundError as error:
+                raise TaskNotFoundError(f"任务不存在：{task_id}") from error
+            try:
+                payload = json.loads(raw_text)
+            except json.JSONDecodeError as error:
+                raise TaskValidationError(f"任务文件不是合法 JSON：{path.name}") from error
 
-        task = TaskRecord.from_dict(payload)
-        if task.task_id != task_id:
-            raise TaskValidationError(
-                f"任务文件名与记录 ID 不一致：{path.name}"
-            )
-        return task
+            task = TaskRecord.from_dict(payload)
+            if task.task_id != task_id:
+                raise TaskValidationError(
+                    f"任务文件名与记录 ID 不一致：{path.name}"
+                )
+            return task
 
     def exists(self, task_id: object) -> bool:
         """判断合法任务 ID 对应的文件是否存在。"""
