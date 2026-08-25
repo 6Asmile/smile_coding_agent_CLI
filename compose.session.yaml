@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: coding-agent-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: coding_agent
+      POSTGRES_USER: coding_agent
+      POSTGRES_PASSWORD: coding_agent_dev_only
+    ports:
+      # 使用独立宿主机端口，避免占用其他项目常用的 5432。
+      - "55432:5432"
+    volumes:
+      - coding_agent_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coding_agent -d coding_agent"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  coding_agent_postgres_data:
