@@ -14,6 +14,7 @@ class Settings:
     anthropic_api_key: str
     anthropic_base_url: str
     model_id: str
+    session_database_url: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -24,6 +25,7 @@ class Settings:
         api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
         base_url = os.getenv("ANTHROPIC_BASE_URL", "").strip()
         model_id = os.getenv("MODEL_ID", "").strip()
+        session_database_url = os.getenv("SESSION_DATABASE_URL", "").strip()
 
         missing = [
             name
@@ -42,6 +44,7 @@ class Settings:
             anthropic_api_key=api_key,
             anthropic_base_url=base_url,
             model_id=model_id,
+            session_database_url=session_database_url,
         )
 
 

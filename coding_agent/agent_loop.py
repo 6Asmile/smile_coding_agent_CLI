@@ -5,6 +5,7 @@ import traceback
 from pathlib import Path
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 from anthropic import APIStatusError
 
@@ -50,6 +51,7 @@ from coding_agent.goals import (
 )
 from coding_agent.harness import (
     AgentSession,
+    SessionManager,
     build_tool_runtime_snapshot,
     create_agent_runtime_context,
 )
@@ -82,6 +84,11 @@ from coding_agent.model_client import (
     create_memory_selector,
     create_model_client,
     create_summary_generator,
+)
+from coding_agent.session_store import (
+    InMemorySessionRepository,
+    PostgresSessionRepository,
+    SessionRepository,
 )
 from coding_agent.teams.coordinator import TeamCoordinator
 from coding_agent.tool_executor import (
@@ -152,6 +159,15 @@ def create_default_agent_session() -> AgentSession:
     return AgentSession(goal_controller=GoalController(evaluator=evaluator))
 
 
+def create_default_session_repository() -> SessionRepository:
+    """按配置选择 PostgreSQL 持久化或内存 Repository。"""
+
+    settings = get_settings()
+    if settings.session_database_url:
+        return PostgresSessionRepository(settings.session_database_url)
+    return InMemorySessionRepository()
+
+
 def render_goal_status(status: GoalStatus) -> str:
     """把 Goal 状态渲染为适合 CLI 阅读的稳定文本。"""
 
@@ -166,6 +182,93 @@ def render_goal_status(status: GoalStatus) -> str:
         f"- Evaluator 失败次数：{status.evaluator_failure_count}\n"
         f"- 最近决策：{status.last_action or '尚未评估'}\n"
         f"- 最近原因：{status.last_reason or '暂无'}"
+    )
+
+
+def render_session_status(session_manager: SessionManager) -> str:
+    """把 Session 列表渲染为 CLI 可读的状态摘要。"""
+
+    lines = [f"当前 Session：{session_manager.active_name}", "可用 Session："]
+    for item in session_manager.describe():
+        marker = "*" if item["active"] else "-"
+        goal = "，有 active Goal" if item["has_active_goal"] else ""
+        lines.append(
+            f"{marker} {item['name']}：{item['message_count']} 条消息{goal}"
+        )
+    return "\n".join(lines)
+
+
+HELP_TEXT = """可用 CLI 指令：
+
+/run                         提交当前多行任务
+/session                    查看当前 Session
+/session list               列出 Session（不显示消息正文）
+/session new [name]         创建并切换到全新 Session；省略名称则自动生成
+/session use <name>         切换到已有 Session
+/session clear              清空当前 Session 的短期上下文
+/goal <condition>           设置并执行一个可验证 Goal
+/goal status                查看当前 Session 的 Goal 状态
+/goal clear                 取消当前 Session 的 active Goal
+/exit                       退出 Coding Agent
+/help                       显示本帮助
+
+普通文本会作为当前 Session 的任务；写入、编辑和命令执行仍需要人工审批。"""
+
+
+def render_help() -> str:
+    """返回稳定的 CLI 帮助文本。"""
+
+    return HELP_TEXT
+
+
+def handle_session_command(
+    command: str,
+    *,
+    session_manager: SessionManager,
+) -> str:
+    """处理不应进入模型上下文的本地 Session 控制命令。"""
+
+    parts = command.strip().split()
+    action = parts[1].lower() if len(parts) >= 2 else "status"
+
+    if action in {"status", "list"}:
+        if len(parts) > 2:
+            return "用法：/session、/session list 或 /session status"
+        return render_session_status(session_manager)
+
+    if action == "new":
+        if len(parts) > 3:
+            return "用法：/session new [name]"
+        name = parts[2] if len(parts) == 3 else ""
+        if not name:
+            while True:
+                name = f"session-{uuid4().hex[:8]}"
+                if name not in session_manager.sessions:
+                    break
+        try:
+            session_manager.create(name)
+        except (TypeError, ValueError) as error:
+            return f"创建 Session 失败：{error}"
+        return f"Session 已创建并切换：{name}"
+
+    if action in {"use", "switch"}:
+        if len(parts) != 3:
+            return "用法：/session use <name>"
+        try:
+            session_manager.use(parts[2])
+        except (KeyError, ValueError) as error:
+            return f"切换 Session 失败：{error}"
+        return f"已切换到 Session：{parts[2]}"
+
+    if action == "clear":
+        if len(parts) != 2:
+            return "用法：/session clear"
+        session_manager.clear()
+        return f"已清空当前 Session 的短期上下文：{session_manager.active_name}"
+
+    return (
+        "未知 Session 命令。可用命令：/session list、/session new <name>、"
+        "/session use <name>、/session clear"
     )
 
 
@@ -1516,12 +1619,15 @@ def read_multiline_query() -> str:
 
         normalized_line = line.strip()
 
-        # 只有尚未输入任务正文时，
-        # /exit 或 /quit 才作为 CLI 控制命令。
+        # 只有尚未输入任务正文时，CLI 控制命令才立即生效。
         #
         # 如果它们出现在多行任务正文中，
         # 则保留为普通用户内容。
-        if not lines and normalized_line in {"/exit", "/quit"}:
+        if not lines and (
+            normalized_line in {"/exit", "/quit"}
+            or normalized_line.startswith(("/session ", "/goal "))
+            or normalized_line in {"/session", "/goal", "/help"}
+        ):
             return normalized_line
 
         if line.strip() == "/run":
@@ -1551,7 +1657,10 @@ def main() -> None:
     #
     # Evaluator 仅在存在 active Goal 且 Agent 准备停止时使用；创建 Session
     # 不会额外发起模型请求。
-    agent_session = create_default_agent_session()
+    session_manager = SessionManager(
+        session_factory=create_default_agent_session,
+        repository=create_default_session_repository(),
+    )
 
     # Runtime 必须在等待用户输入前启动，
     # 这样 durable pending Job 可以在 CLI
@@ -1572,6 +1681,18 @@ def main() -> None:
             if not query:
                 print("任务不能为空，请重新输入")
                 continue
+
+            if query == "/help":
+                print(render_help())
+                continue
+
+            if query == "/session" or query.startswith("/session "):
+                print(handle_session_command(query, session_manager=session_manager))
+                continue
+
+            # 每轮读取当前活动 Session；/session use 切换后，
+            # 后续普通任务自然进入新的独立消息链。
+            agent_session = session_manager.active
 
             if query.startswith("/goal"):
                 goal_command = query.removeprefix("/goal").strip()

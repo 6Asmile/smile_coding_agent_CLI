@@ -13,6 +13,8 @@ dependencies = [
     "croniter>=6.2.4,<7",
     # 从 .env 文件读取 API Key、模型名称等本地配置。
     "filelock>=3.16,<4",
+    # Session 持久化使用 PostgreSQL；binary extra 便于 Windows/PyCharm 本地学习。
+    "psycopg[binary]>=3.2,<4",
     "python-dotenv>=1.0.0",
     # 后续实现权限规则、Skill 和配置文件时使用 YAML。
     "pyyaml>=6.0",
