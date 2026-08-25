@@ -280,5 +280,7 @@ def test_non_boolean_background_flag_is_rejected(
     )
 
     assert is_error is True
-    assert result == "run_in_background 必须是布尔值"
+    # 当前 Host 会在 Permission/Handler 之前统一校验 Schema，
+    # 因此畸形输入不会再进入命令工具实现。
+    assert result == "工具参数校验失败：run_command.run_in_background 必须是布尔值"
     assert manager.list_jobs() == ()

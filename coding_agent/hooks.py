@@ -109,6 +109,18 @@ class HookRegistry:
 
         self._handlers[event].append(handler)
 
+    def handlers_for(
+        self,
+        event: HookEvent,
+    ) -> tuple[HookHandler, ...]:
+        """返回指定事件的只读 Handler 快照。
+
+        Harness 只使用这个接口检查不可替换的安全 Hook 是否已经安装，
+        不把内部可变列表暴露给调用方。
+        """
+
+        return tuple(self._handlers[event])
+
     def trigger(
         self,
         event: HookEvent,

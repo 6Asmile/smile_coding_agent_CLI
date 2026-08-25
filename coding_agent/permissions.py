@@ -10,6 +10,7 @@ from coding_agent.hooks import (
     HookResult,
     ToolCallContext,
 )
+from coding_agent.tool_validation import validate_builtin_tool_input
 
 # 工具名、工具参数、审批原因 → 用户是否批准。
 ApprovalCallback = Callable[
@@ -95,6 +96,8 @@ SAFE_INTERNAL_TOOLS = {
     # 连接 Server 只改变本次 Harness 的可用工具池，
     # 不直接修改工作区或外部业务数据。
     "connect_mcp",
+    # Workflow 只能运行宿主注册的无外部副作用编排；模型不能上传代码。
+    "Workflow",
 }
 
 ExternalPermissionResolver = Callable[[str], str]
@@ -212,10 +215,7 @@ def evaluate_tool_call(
 
         return PermissionResult(
             decision=PermissionDecision.ASK,
-            reason=(
-                "该操作将取消 Cron 任务："
-                f"{job_id}"
-            ),
+            reason=(f"该操作将取消 Cron 任务：{job_id}"),
         )
 
     if tool_name in WRITE_TOOLS:
@@ -252,6 +252,21 @@ class PermissionHook:
         context: ToolCallContext,
     ) -> HookResult | None:
         """检查权限，必要时请求审批或阻止工具执行。"""
+
+        # 必须先验证参数，再决定是否需要用户批准。
+        #
+        # 否则 write_file {} 这样的畸形调用会先弹出审批；用户即使批准，
+        # 后续 Handler 仍只能因缺少 path/content 而失败，既浪费一次审批，
+        # 也会诱导模型进入重复调用循环。
+        validation_error = validate_builtin_tool_input(
+            context.tool_name,
+            context.tool_input,
+        )
+        if validation_error is not None:
+            return HookResult(
+                blocked=True,
+                reason=validation_error,
+            )
 
         permission = evaluate_tool_call(
             tool_name=context.tool_name,

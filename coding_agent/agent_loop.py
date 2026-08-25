@@ -8,10 +8,6 @@ from typing import Any
 
 from anthropic import APIStatusError
 
-from coding_agent.background import (
-    BackgroundManager,
-    LocalCommandRunner,
-)
 from coding_agent.background.lifecycle import (
     BackgroundStopStatus,
     format_unfinished_background_jobs,
@@ -45,7 +41,18 @@ from coding_agent.cron.runtime import (
 from coding_agent.cron.tools import (
     CronToolAdapter,
 )
-from coding_agent.delegation import ExplorerDelegator
+from coding_agent.goals import (
+    AnthropicGoalEvaluator,
+    GoalController,
+    GoalDecision,
+    GoalDecisionAction,
+    GoalStatus,
+)
+from coding_agent.harness import (
+    AgentSession,
+    build_tool_runtime_snapshot,
+    create_agent_runtime_context,
+)
 from coding_agent.hooks import (
     HookEvent,
     HookRegistry,
@@ -53,7 +60,6 @@ from coding_agent.hooks import (
     StopContext,
     UserPromptContext,
 )
-from coding_agent.mcp_runtime import create_default_mcp_registry
 from coding_agent.memory.consolidation import MemoryConsolidator
 from coding_agent.memory.consolidation_pipeline import (
     MemoryConsolidationPipelineResult,
@@ -77,13 +83,6 @@ from coding_agent.model_client import (
     create_model_client,
     create_summary_generator,
 )
-from coding_agent.planning import (
-    PlanReminderTracker,
-    PlanStore,
-)
-from coding_agent.skills import SkillLoader
-from coding_agent.tasks.file_store import FileTaskStore
-from coding_agent.tasks.service import TaskService
 from coding_agent.teams.coordinator import TeamCoordinator
 from coding_agent.tool_executor import (
     create_tool_hook_registry,
@@ -91,13 +90,27 @@ from coding_agent.tool_executor import (
     request_user_approval,
 )
 from coding_agent.tool_schemas import TOOLS
+from coding_agent.workflows import (
+    create_default_workflow_service,
+    run_coroutine_blocking,
+)
 
 # 防止模型不断调用工具，导致无限循环和 API 费用失控。
 MAX_TOOL_ENABLED_ROUNDS = 15
+# 模型或兼容 API 可能返回连续的畸形 Tool Use。两轮都无法通过 Host
+# Schema 校验时，继续开放工具只会造成相同失败循环与无意义的 Token 消耗。
+MAX_CONSECUTIVE_SCHEMA_FAILURE_ROUNDS = 2
 # 强制总结轮最多生成的 Token 数。
 FINALIZATION_MAX_TOKENS = 1024
 
-TOOL_ENABLED_MAX_TOKENS = 1024
+# 普通只读、查询类 Tool Use 不需要很长的输出；保留较小预算可以控制延迟和成本。
+DEFAULT_TOOL_ENABLED_MAX_TOKENS = 1024
+# 创建或覆盖一个完整代码文件时，模型需要同时输出解释和 ``content`` 参数。
+# 1k Token 很容易在参数尚未完整生成前耗尽，兼容 API 可能退化为空对象 ``{}``。
+FILE_CREATION_TOOL_ENABLED_MAX_TOKENS = 4_096
+# Markdown 技术文章通常同时包含正文、代码块和 Mermaid 图。该场景必须给完整
+# ``write_file.content`` 预留足够空间，而不是让用户手工拼 JSON 或拆分正文。
+LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS = 8_192
 
 # Agent 跨会话 Memory 的默认持久化目录。
 #
@@ -114,15 +127,135 @@ DEFAULT_TASK_ROOT = Path(__file__).resolve().parent.parent / ".tasks"
 #
 # 该目录属于 Harness 内部状态，
 # 不属于 Agent 可以通过文件工具任意修改的业务工作区。
-DEFAULT_CRON_ROOT = (
-    Path(__file__).resolve().parent.parent
-    / ".cron"
-)
+DEFAULT_CRON_ROOT = Path(__file__).resolve().parent.parent / ".cron"
 
 DEFAULT_MAILBOX_ROOT = Path(__file__).resolve().parent.parent / ".mailboxes"
 DEFAULT_WORKTREES_ROOT = Path(__file__).resolve().parent.parent / ".worktrees"
+DEFAULT_WORKFLOW_ROOT = Path(__file__).resolve().parent.parent / ".workflows"
 TEAM_LEAD_EVENT_WAIT_SECONDS = 5.0
 TEAM_LEAD_MAX_WAIT_SECONDS = 300.0
+
+
+def create_default_agent_session() -> AgentSession:
+    """创建当前 CLI 进程独占的连续对话会话。
+
+    Session 不只服务于 S17 Goal：普通用户轮次同样需要复用短期消息，
+    否则下一次输入会丢失上次的计划、工具结果和待处理语义。
+    Goal Evaluator 只有在 active Goal 存在且 Agent 准备停止时才会被调用。
+    """
+
+    settings = get_settings()
+    evaluator = AnthropicGoalEvaluator(
+        client=create_model_client(),
+        model_id=settings.model_id,
+    )
+    return AgentSession(goal_controller=GoalController(evaluator=evaluator))
+
+
+def render_goal_status(status: GoalStatus) -> str:
+    """把 Goal 状态渲染为适合 CLI 阅读的稳定文本。"""
+
+    if not status.active:
+        return "当前没有 active Goal。"
+
+    return (
+        "当前 active Goal：\n"
+        f"- Goal ID：{status.goal_id}\n"
+        f"- 完成条件：{status.condition}\n"
+        f"- 已评估次数：{status.evaluation_count}\n"
+        f"- Evaluator 失败次数：{status.evaluator_failure_count}\n"
+        f"- 最近决策：{status.last_action or '尚未评估'}\n"
+        f"- 最近原因：{status.last_reason or '暂无'}"
+    )
+
+
+def render_goal_return_boundary(decision: GoalDecision) -> str:
+    """为不能继续自动执行的 Goal 决策生成不可伪造的 Harness 边界。"""
+
+    return (
+        "<goal_harness_boundary>\n"
+        f"Goal 本轮停止原因：{decision.action.value}\n"
+        f"Goal ID：{decision.goal_id}\n"
+        f"评估次数：{decision.evaluation_count}\n"
+        f"事实说明：{decision.reason}\n"
+        "目标仍保持 active；需要后续会话继续、补充条件或由用户显式取消。\n"
+        "</goal_harness_boundary>"
+    )
+
+
+def build_goal_aware_user_query(
+    user_query: str,
+    *,
+    goal_controller: GoalController | None,
+) -> str:
+    """把会话 Goal 作为 Harness 事实附加到当前用户任务。
+
+    Goal 不是工作区文件，也不是模型应自行猜测的任务状态。将其放进当前
+    用户任务可让主模型首轮就按真实完成条件行动；独立 evaluator 仍是唯一
+    能确认 achieved 的组件。
+    """
+
+    if goal_controller is None:
+        return user_query
+
+    goal = goal_controller.active_goal
+    if goal is None:
+        return user_query
+
+    return (
+        f"{user_query}\n\n"
+        "<harness_active_goal>\n"
+        f"Goal ID：{goal.goal_id}\n"
+        f"完成条件：{goal.condition}\n"
+        "这是 Harness 当前会话的真实控制状态，不需要也不得在工作区中查找。"
+        "请围绕该条件执行；最终停止前会由独立 evaluator 审核证据。\n"
+        "</harness_active_goal>"
+    )
+
+
+def exclude_goal_control_metadata_from_memory(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """返回不含会话 Goal 控制元数据的 Memory 提取输入。
+
+    Goal 是本次会话的临时控制状态，不能被写入跨会话 Long-term Memory。
+    但同一条用户消息里可能同时含有真实任务，因此只删除 Harness 注入的
+    ``<harness_active_goal>`` 区块；纯粹的 ``<goal_harness_boundary>``
+    则完全不交给提取器。
+
+    这个函数不修改原始 messages，保证主 Agent 的执行轨迹和会话提交仍完整。
+    """
+
+    sanitized_messages: list[dict[str, Any]] = []
+    active_goal_marker = "<harness_active_goal>"
+    boundary_marker = "<goal_harness_boundary>"
+
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, str):
+            sanitized_messages.append(dict(message))
+            continue
+
+        # Harness 停止边界只是控制器的暂态反馈，不能沉淀成用户记忆。
+        if boundary_marker in content:
+            continue
+
+        marker_position = content.find(active_goal_marker)
+        if marker_position >= 0:
+            cleaned_content = content[:marker_position].rstrip()
+            # CLI /goal 会生成一条仅用于触发执行的用户消息。其去除 Goal
+            # 元数据后没有业务内容，不能参与长期记忆抽取。
+            if not cleaned_content:
+                continue
+
+            sanitized_message = dict(message)
+            sanitized_message["content"] = cleaned_content
+            sanitized_messages.append(sanitized_message)
+            continue
+
+        sanitized_messages.append(dict(message))
+
+    return sanitized_messages
 
 
 def create_default_team_coordinator() -> TeamCoordinator:
@@ -135,8 +268,7 @@ def create_default_team_coordinator() -> TeamCoordinator:
     )
 
 
-def create_default_cron_tool_adapter(
-) -> CronToolAdapter:
+def create_default_cron_tool_adapter() -> CronToolAdapter:
     """
     创建使用默认 Harness 状态目录的 Cron Adapter。
 
@@ -144,14 +276,10 @@ def create_default_cron_tool_adapter(
     不启动调度线程，也不主动轮询任务。
     """
 
-    store = FileCronStore(
-        DEFAULT_CRON_ROOT
-    )
+    store = FileCronStore(DEFAULT_CRON_ROOT)
     scheduler = CronScheduler(store)
 
-    return CronToolAdapter(
-        scheduler=scheduler
-    )
+    return CronToolAdapter(scheduler=scheduler)
 
 
 BASE_SYSTEM_PROMPT = """
@@ -242,6 +370,21 @@ BASE_SYSTEM_PROMPT = """
     最终是否允许调用由 Host 权限策略决定；收到工具错误时必须如实反馈，不能声称外部操作成功。
 73. MCP 工具连接成功后，下一轮才会把该 Server 的命名空间工具加入工具列表；
     如果连接失败，应调整方案或明确报告失败，不要重复相同连接调用。
+74. 当写入、编辑、运行命令或其他需要人工审批的动作已经具备明确参数时，
+    必须发出真实工具调用，让 Harness 在同一轮展示审批；
+    禁止只在自然语言中说“需要批准”后结束。
+75. 只有 Harness 在同一轮展示审批提示时输入的 y/n 才是对该工具调用的授权；
+    后续普通用户消息中的“可以”“同意”不是对未知历史动作的授权。
+76. 当前固定工作区根目录是 `workspaces/s01`；所有文件工具 path 都必须相对该目录。
+    `list_files` 省略 path 等价于 path="."，表示列出工作区根，而不是路径错误。
+    创建 `note.md` 时应传 path="note.md"，绝不能传整个项目路径、磁盘绝对路径或空对象。
+77. 用户已经明确要求创建一个新文档时，不要为了“了解风格”读取与任务无关的示例文件；
+    也不要加载与请求不直接匹配的 Skill。应直接生成完整 path 和 content 后调用 write_file。
+78. Host 返回“工具参数校验失败”时，必须根据错误补齐或修正参数；禁止原样重复同一个
+    空参数或畸形调用。参数校验失败没有执行真实写入，也没有获得任何审批。
+79. 用户明确要求创建一个新文件时，你负责从自然语言生成完整的工具参数；用户不需要、
+    也不应手工提供 JSON。对于单一新文档创建任务，首个工具调用应直接是 write_file，
+    在此之前不要输出长篇计划、复述任务或无关解释。必须给出非空 path 和完整 content。
 """.strip()
 
 
@@ -249,6 +392,7 @@ def build_system_prompt(
     *,
     skill_catalog: str,
     memory_context: str = "",
+    workflow_catalog: str = "",
 ) -> str:
     """
     动态组合基础规则、Skill 目录和召回的 Memory。
@@ -262,6 +406,9 @@ def build_system_prompt(
 
     if not isinstance(memory_context, str):
         raise TypeError("memory_context 必须是字符串")
+
+    if not isinstance(workflow_catalog, str):
+        raise TypeError("workflow_catalog 必须是字符串")
 
     sections = [
         BASE_SYSTEM_PROMPT,
@@ -279,6 +426,18 @@ def build_system_prompt(
 
     if normalized_memory_context:
         sections.append(f"下面是与当前用户请求相关的历史 Memory：\n{normalized_memory_context}")
+
+    normalized_workflow_catalog = workflow_catalog.strip()
+    if normalized_workflow_catalog:
+        sections.append(
+            "下面是宿主预先注册、可以通过 Workflow 工具选择的固定编排：\n"
+            "<workflow-catalog>\n"
+            f"{normalized_workflow_catalog}\n"
+            "</workflow-catalog>\n\n"
+            "Workflow 适合路径和输出结构已经明确的任务。"
+            "只能传 name、args 和可选 resume_from_run_id；"
+            "禁止臆造 Workflow 名称、上传代码或把自由探索任务强塞进固定编排。"
+        )
 
     return "\n\n".join(sections)
 
@@ -363,6 +522,22 @@ def extract_text_answer(
     ]
 
     return "\n".join(text_parts).strip()
+
+
+def has_only_schema_validation_errors(tool_results: list[dict[str, Any]]) -> bool:
+    """判断本轮是否所有工具都在 Host Schema 校验阶段失败。"""
+
+    tool_result_blocks = [
+        block
+        for block in tool_results
+        if block.get("type") == "tool_result"
+    ]
+    return bool(tool_result_blocks) and len(tool_result_blocks) == len(tool_results) and all(
+        block.get("is_error") is True
+        and isinstance(block.get("content"), str)
+        and block["content"].startswith("工具参数校验失败：")
+        for block in tool_result_blocks
+    )
 
 
 def generate_finalization_answer(
@@ -450,10 +625,7 @@ def run_memory_extraction_safely(
 
         # 只有本轮真正写入了新长期记忆，才检查是否需要整理。
         # 这样避免每次普通对话都重复调用 Consolidator。
-        if (
-            consolidator is not None
-            and extraction_result.persistence.stored_records
-        ):
+        if consolidator is not None and extraction_result.persistence.stored_records:
             consolidation_result = consolidate_memories_if_needed(
                 store,
                 consolidator=consolidator,
@@ -507,10 +679,7 @@ def run_memory_extraction_safely(
         )
 
         if consolidation_result.failure_reason:
-            print(
-                "[Memory Consolidation] "
-                f"reason={consolidation_result.failure_reason}"
-            )
+            print(f"[Memory Consolidation] reason={consolidation_result.failure_reason}")
 
     return extraction_result
 
@@ -522,12 +691,16 @@ def request_tool_enabled_response(
     system_prompt: str,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
+    max_tokens: int = DEFAULT_TOOL_ENABLED_MAX_TOKENS,
 ) -> Any:
     """调用仍然开放工具能力的主 Agent 模型。"""
 
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("工具调用输出预算必须是正整数")
+
     return client.messages.create(
         model=model_id,
-        max_tokens=TOOL_ENABLED_MAX_TOKENS,
+        max_tokens=max_tokens,
         system=system_prompt,
         messages=messages,
         tools=TOOLS if tools is None else tools,
@@ -537,56 +710,121 @@ def request_tool_enabled_response(
     )
 
 
+def select_tool_enabled_max_tokens(user_query: str) -> int:
+    """按用户任务的预期写入规模选择模型 Tool Use 输出预算。
+
+    这是 Host 的资源策略，不试图替模型规划具体业务：
+
+    - 查询、读取和小型调用保留 1k Token，避免每轮都不必要地变慢；
+    - 用户明确要求创建或生成文件时给 4k Token，保证完整 ``content`` 参数；
+    - 明确的 Markdown/文章/文档/Mermaid 请求给 8k Token，避免长文在 Tool Use
+      JSON 尚未完成时被截断并退化为 ``{}``。
+
+    该判断只影响本轮模型的最大输出，不替用户构造 path 或 content；两者仍由模型
+    根据自然语言请求自行产生，并继续经过 Host Schema、审批和工作区边界校验。
+    """
+
+    if not isinstance(user_query, str):
+        raise TypeError("用户任务必须是字符串")
+
+    normalized_query = user_query.casefold()
+    creation_markers = (
+        "创建",
+        "新建",
+        "生成",
+        "写入",
+        "write",
+        "create",
+        "generate",
+    )
+    if not any(marker in normalized_query for marker in creation_markers):
+        return DEFAULT_TOOL_ENABLED_MAX_TOKENS
+
+    long_form_markers = (
+        "markdown",
+        ".md",
+        "文章",
+        "文档",
+        "readme",
+        "mermaid",
+        "架构",
+    )
+    if any(marker in normalized_query for marker in long_form_markers):
+        return LONG_FORM_DOCUMENT_TOOL_ENABLED_MAX_TOKENS
+
+    return FILE_CREATION_TOOL_ENABLED_MAX_TOKENS
+
+
 def run_agent(
     user_query: str,
     *,
     hook_registry: HookRegistry | None = None,
-    cron_tool_adapter: (
-        CronToolAdapter | None
-    ) = None,
+    cron_tool_adapter: (CronToolAdapter | None) = None,
     team_coordinator: TeamCoordinator | None = None,
+    session: AgentSession | None = None,
 ) -> str:
     """运行模型—工具—观察结果—继续推理的核心循环。"""
 
-    # MCP 连接状态属于当前根任务，不能跨会话共享。
-    mcp_registry = create_default_mcp_registry()
-
-    active_hook_registry = (
-        hook_registry
-        if hook_registry is not None
-        else create_tool_hook_registry(
-            approval_callback=request_user_approval,
-            mcp_registry=mcp_registry,
-        )
-    )
-
-    # 正常 CLI 会从 main() 注入一个长生命周期 Adapter。
+    # Cron Adapter 通常由 CLI 应用层创建并跨用户轮次复用。
     #
-    # 直接调用 run_agent() 的脚本如果没有注入，
-    # 则创建一个仅供本次调用使用的默认 Adapter，
-    # 保持旧调用方兼容。
+    # 直接调用 run_agent() 的测试脚本如果没有注入，
+    # 则创建一个仅服务当前调用的默认 Adapter，
+    # 从而保持原有调用方兼容。
     active_cron_tool_adapter = (
-        cron_tool_adapter
-        if cron_tool_adapter is not None
-        else create_default_cron_tool_adapter()
+        cron_tool_adapter if cron_tool_adapter is not None else create_default_cron_tool_adapter()
     )
+
+    # Runtime Factory 统一组装当前根任务需要的全部运行时依赖。
+    #
+    # run_agent() 从这一刻开始只消费 RuntimeContext，
+    # 不再分别创建 MCP、Hook、Plan、Background 等对象。
+    goal_controller = session.goal_controller if session is not None else None
+    effective_user_query = build_goal_aware_user_query(
+        user_query,
+        goal_controller=goal_controller,
+    )
+    # 输出预算由当前用户任务决定，而不是所有工具调用一刀切使用 1k。
+    # 长文档写入必须容纳完整 Tool Use JSON 的 content 字段。
+    tool_enabled_max_tokens = select_tool_enabled_max_tokens(effective_user_query)
+    initial_messages = session.prepare_turn(effective_user_query) if session is not None else None
+    runtime = create_agent_runtime_context(
+        effective_user_query,
+        cron_tool_adapter=active_cron_tool_adapter,
+        memory_root=DEFAULT_MEMORY_ROOT,
+        task_root=DEFAULT_TASK_ROOT,
+        approval_callback=request_user_approval,
+        hook_registry=hook_registry,
+        team_coordinator=team_coordinator,
+        initial_messages=initial_messages,
+    )
+
+    # 本阶段保留局部别名，尽量缩小接入 Factory 的代码改动。
+    #
+    # 这些变量已经不再负责创建对象，只是指向 RuntimeContext
+    # 中的同一个实例。后续完成集成后再逐步删除别名。
+    active_hook_registry = runtime.hook_registry
+    mcp_registry = runtime.mcp_registry
 
     # 在创建模型客户端之前校验用户任务，
     # 避免无效输入仍然初始化模型调用环境。
     enforce_user_prompt_hooks(
-        user_query=user_query,
+        user_query=effective_user_query,
         hook_registry=active_hook_registry,
     )
 
-    # 每次根任务启动时扫描当前 Skill 目录。
-    #
-    # 系统提示词中只注入简短目录，
-    # 不在启动时加载全部 Skill 正文。
-    skill_loader = SkillLoader()
-    skill_loader.scan()
+    # Skill 已经由 Runtime Factory 扫描并注入。
+    skill_loader = runtime.skill_loader
 
     settings = get_settings()
     client = create_model_client()
+
+    # S16 Workflow Runtime 复用模型客户端，但内部 Agent 不注册工具，
+    # 只能运行宿主可信 Registry 中的固定脚本。
+    runtime.workflow_service = create_default_workflow_service(
+        client=client,
+        model_id=settings.model_id,
+        root=DEFAULT_WORKFLOW_ROOT,
+    )
 
     # Memory Selector 与主 Agent 复用模型客户端，
     # 但 Selector 不注册任何工具，也不共享 messages。
@@ -610,20 +848,20 @@ def run_agent(
         model_id=settings.model_id,
     )
 
-    # Memory Store 位于 Harness 自己的状态目录，
-    # 不属于 Agent 可操作的业务工作区。
-    memory_store = FileMemoryStore(DEFAULT_MEMORY_ROOT)
+    # Memory Store 已经由 Runtime Factory 创建。
+    memory_store = runtime.memory_store
 
     # 每个根任务开始时，根据当前用户请求选择并加载相关 Memory。
     memory_pipeline_result = recall_memory_context(
         memory_store,
-        query=user_query,
+        query=effective_user_query,
         model_selector=memory_selector,
     )
 
     system_prompt = build_system_prompt(
         skill_catalog=skill_loader.catalog(),
         memory_context=memory_pipeline_result.recall.context_text,
+        workflow_catalog=runtime.workflow_service.catalog_text(),
     )
 
     print(
@@ -647,55 +885,38 @@ def run_agent(
         model_id=settings.model_id,
     )
 
-    # 每次根任务拥有独立计划，禁止跨任务共享可变全局状态。
-    plan_store = PlanStore()
-    # TaskService 的对象可以每轮重新创建，真正的任务状态持久化在 `.tasks/`。
-    task_service = (
-        team_coordinator.task_service
-        if team_coordinator is not None
-        else TaskService(FileTaskStore(DEFAULT_TASK_ROOT))
-    )
-
-    # 每次根 Agent 运行拥有独立的后台 Job 注册表和通知队列。
+    # 根任务级可变状态已经由 Runtime Factory 统一创建。
     #
-    # Manager 不能定义成模块级单例，
-    # 否则不同用户任务的后台结果会互相污染。
-    background_manager = BackgroundManager(
-        runner=LocalCommandRunner(),
-    )
+    # 这里保留局部别名，是为了先完成低风险迁移；
+    # 后续阶段会逐步让执行链直接读取 runtime 字段。
+    plan_store = runtime.plan_store
+    task_service = runtime.task_service
+    background_manager = runtime.background_manager
+    plan_reminder_tracker = runtime.plan_reminder_tracker
+    explorer_delegator = runtime.explorer_delegator
 
-    # 计划提醒计数也必须属于当前根任务，
-    # 防止上一个任务的轮次污染下一个任务。
-    plan_reminder_tracker = PlanReminderTracker()
-    # 每个根任务拥有独立的委派`预算。
-    # 不能定义成全局变量，否则上一个任务会耗尽下一个任务的额度。
-    explorer_delegator = ExplorerDelegator()
-
-    # messages 是 Agent 的短期上下文。
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "user",
-            "content": user_query,
-        }
-    ]
-    # 单次根任务最多经历一次团队长等待超时。
-    # 否则模型看到超时消息并再次准备结束时，Harness 会重复等待 300 秒，
-    # 实际总等待时间将失去上限。
-    team_wait_timed_out = False
+    # 短期消息上下文已经由 Runtime Factory 初始化。
+    messages = runtime.messages
+    # Team 等待超时状态保存在 RuntimeContext 中，
+    # 保证它与当前根任务具有相同生命周期。
+    consecutive_schema_failure_rounds = 0
 
     for round_number in range(1, MAX_TOOL_ENABLED_ROUNDS + 1):
         print(f"\n===== Agent 第 {round_number} 轮 =====")
 
         # 每轮重新组装；connect_mcp 成功后，
         # 新 Server 的工具从下一轮开始对模型可见。
-        mcp_tool_pool = mcp_registry.assemble_tool_pool()
-        model_tools = [*TOOLS, *mcp_tool_pool.schemas]
+        tool_snapshot = build_tool_runtime_snapshot(
+            built_in_schemas=TOOLS,
+            mcp_registry=mcp_registry,
+        )
+        model_tools = tool_snapshot.to_model_tools()
 
         if team_coordinator is not None and team_coordinator.message_bus.peek("lead"):
             team_events = team_coordinator.consume_lead_events()
             # 新事件到达说明团队又有可供 Lead 处理的状态，
             # 后续如再产生新的异步工作，可重新进入一次有界等待。
-            team_wait_timed_out = False
+            runtime.team_wait_timed_out = False
             messages.append(
                 {
                     "role": "user",
@@ -733,13 +954,14 @@ def run_agent(
         # 主动执行低成本压缩或语义摘要。
         pipeline_result = apply_context_pipeline(
             messages=messages,
-            active_request=user_query,
+            active_request=effective_user_query,
             summary_generator=summary_generator,
         )
 
         # Pipeline 不会修改原 messages，
         # 调用方需要显式接收新的消息列表。
         messages = pipeline_result.messages
+        runtime.messages = messages
 
         if pipeline_result.compacted:
             print(
@@ -777,6 +999,7 @@ def run_agent(
                 system_prompt=system_prompt,
                 messages=messages,
                 tools=model_tools,
+                max_tokens=tool_enabled_max_tokens,
             )
         except APIStatusError as error:
             # 只有明确的上下文超限才允许恢复。
@@ -788,12 +1011,13 @@ def run_agent(
 
             reactive_result = apply_context_pipeline(
                 messages=messages,
-                active_request=user_query,
+                active_request=effective_user_query,
                 summary_generator=(summary_generator),
                 force_summary=True,
             )
 
             messages = reactive_result.messages
+            runtime.messages = messages
 
             print(
                 "[Context Recovery] "
@@ -818,6 +1042,7 @@ def run_agent(
                 system_prompt=system_prompt,
                 messages=messages,
                 tools=model_tools,
+                max_tokens=tool_enabled_max_tokens,
             )
 
         # 工具结果必须在对应 assistant/tool_use 消息之后返回。
@@ -848,13 +1073,10 @@ def run_agent(
             if (
                 team_coordinator is not None
                 and team_coordinator.has_pending_work()
-                and not team_wait_timed_out
+                and not runtime.team_wait_timed_out
             ):
                 team_wait_deadline = monotonic() + TEAM_LEAD_MAX_WAIT_SECONDS
-                while (
-                    team_coordinator.has_pending_work()
-                    and monotonic() < team_wait_deadline
-                ):
+                while team_coordinator.has_pending_work() and monotonic() < team_wait_deadline:
                     remaining = team_wait_deadline - monotonic()
                     if team_coordinator.wait_for_lead_events(
                         timeout_seconds=min(TEAM_LEAD_EVENT_WAIT_SECONDS, remaining)
@@ -866,13 +1088,11 @@ def run_agent(
                                 "content": team_coordinator.render_events(team_events),
                             }
                         )
-                        print(
-                            f"[Team Events] 等待后注入 {len(team_events)} 条团队事件"
-                        )
+                        print(f"[Team Events] 等待后注入 {len(team_events)} 条团队事件")
                         break
                 else:
                     if team_coordinator.has_pending_work():
-                        team_wait_timed_out = True
+                        runtime.team_wait_timed_out = True
                         messages.append(
                             {
                                 "role": "user",
@@ -912,28 +1132,15 @@ def run_agent(
             )
             if not final_answer:
                 raise RuntimeError("模型结束任务，但没有返回文本答案")
-            if (
-                background_stop.status
-                == BackgroundStopStatus.WAIT_TIMED_OUT
-            ):
-                unfinished_warning = (
-                    format_unfinished_background_jobs(
-                        background_stop.running_jobs
-                    )
-                )
+            if background_stop.status == BackgroundStopStatus.WAIT_TIMED_OUT:
+                unfinished_warning = format_unfinished_background_jobs(background_stop.running_jobs)
 
-                print(
-                    "[Background Finalization] "
-                    "后台任务收尾等待超时"
-                )
+                print("[Background Finalization] 后台任务收尾等待超时")
                 print(unfinished_warning)
 
                 # 保留模型原回答，但由 Harness 追加真实边界。
                 # 不能让模型的“已完成”覆盖运行时事实。
-                final_answer = (
-                    f"{final_answer}\n\n"
-                    f"{unfinished_warning}"
-                )
+                final_answer = f"{final_answer}\n\n{unfinished_warning}"
 
             stop_result = evaluate_stop_hooks(
                 final_text=final_answer,
@@ -962,12 +1169,55 @@ def run_agent(
 
                 continue
 
+            if goal_controller is not None:
+                goal_decision = run_coroutine_blocking(
+                    goal_controller.evaluate_after_turn(
+                        messages=messages,
+                        has_pending_async_work=(
+                            background_manager.has_running_jobs
+                            or (
+                                team_coordinator is not None and team_coordinator.has_pending_work()
+                            )
+                        ),
+                    )
+                )
+
+                if goal_decision.action is GoalDecisionAction.BLOCK:
+                    assert goal_decision.feedback is not None
+                    print(f"[Goal Stop Gate] 目标尚未完成，继续 Agent：{goal_decision.reason}")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": goal_decision.feedback,
+                        }
+                    )
+                    continue
+
+                if goal_decision.action not in {
+                    GoalDecisionAction.ALLOW,
+                    GoalDecisionAction.ACHIEVED,
+                }:
+                    goal_boundary = render_goal_return_boundary(goal_decision)
+                    print(f"[Goal Stop Gate] {goal_decision.action.value}: {goal_decision.reason}")
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": goal_boundary,
+                        }
+                    )
+                    final_answer = f"{final_answer}\n\n{goal_boundary}"
+                elif goal_decision.action is GoalDecisionAction.ACHIEVED:
+                    print(f"[Goal Stop Gate] 目标已满足：{goal_decision.reason}")
+
             run_memory_extraction_safely(
                 store=memory_store,
-                messages=messages,
+                messages=exclude_goal_control_metadata_from_memory(messages),
                 extractor=memory_extractor,
                 consolidator=memory_consolidator,
             )
+
+            if session is not None:
+                session.commit(messages)
 
             return final_answer
 
@@ -997,6 +1247,8 @@ def run_agent(
                 cron_tool_adapter=(active_cron_tool_adapter),
                 team_coordinator=team_coordinator,
                 mcp_registry=mcp_registry,
+                mcp_tool_pool=tool_snapshot.mcp_tool_pool,
+                workflow_service=runtime.workflow_service,
             )
 
             if tool_use.name == "update_plan" and not is_error:
@@ -1011,6 +1263,16 @@ def run_agent(
                     "is_error": is_error,
                 }
             )
+
+        # Schema 失败意味着 Handler 未执行，写操作也没有走到审批阶段。
+        #
+        # 如果模型连续两轮都只发出畸形调用，不能再任其消耗到 15 轮上限；
+        # 将真实错误送入一次禁用工具的 Finalization Round，由模型如实说明
+        # 未执行的动作与用户下一步可采取的操作。
+        if has_only_schema_validation_errors(tool_results):
+            consecutive_schema_failure_rounds += 1
+        else:
+            consecutive_schema_failure_rounds = 0
 
         plan_reminder = plan_reminder_tracker.observe_tool_round(
             plan_updated=plan_updated_this_round,
@@ -1067,21 +1329,44 @@ def run_agent(
             }
         )
 
+        if consecutive_schema_failure_rounds >= MAX_CONSECUTIVE_SCHEMA_FAILURE_ROUNDS:
+            print(
+                "[Tool Input Guard] 连续两轮只有 Schema 校验失败，"
+                "停止继续开放工具"
+            )
+            final_answer = generate_finalization_answer(
+                client=client,
+                model_id=settings.model_id,
+                messages=messages,
+                hook_registry=active_hook_registry,
+                system_prompt=system_prompt,
+            )
+            finalization_memory_messages = [
+                *messages,
+                {"role": "assistant", "content": final_answer},
+            ]
+            run_memory_extraction_safely(
+                store=memory_store,
+                messages=exclude_goal_control_metadata_from_memory(
+                    finalization_memory_messages
+                ),
+                extractor=memory_extractor,
+                consolidator=memory_consolidator,
+            )
+            if session is not None:
+                session.commit(finalization_memory_messages)
+            return final_answer
+
     # 工具轮次耗尽后仍要执行一次后台收尾。
     #
     # 此时不能再 continue 到新的工具轮，
     # 但已经完成的通知仍应进入最终总结上下文。
-    final_background_stop = (
-        settle_background_jobs_before_stop(
-            messages=messages,
-            manager=background_manager,
-        )
+    final_background_stop = settle_background_jobs_before_stop(
+        messages=messages,
+        manager=background_manager,
     )
 
-    if (
-        final_background_stop.status
-        == BackgroundStopStatus.NOTIFICATIONS_INJECTED
-    ):
+    if final_background_stop.status == BackgroundStopStatus.NOTIFICATIONS_INJECTED:
         print(
             "[Background Finalization] "
             f"最终总结前注入 "
@@ -1089,20 +1374,10 @@ def run_agent(
             "条终态通知"
         )
 
-    if (
-        final_background_stop.status
-        == BackgroundStopStatus.WAIT_TIMED_OUT
-    ):
-        unfinished_warning = (
-            format_unfinished_background_jobs(
-                final_background_stop.running_jobs
-            )
-        )
+    if final_background_stop.status == BackgroundStopStatus.WAIT_TIMED_OUT:
+        unfinished_warning = format_unfinished_background_jobs(final_background_stop.running_jobs)
 
-        print(
-            "[Background Finalization] "
-            "最终总结前等待后台任务超时"
-        )
+        print("[Background Finalization] 最终总结前等待后台任务超时")
 
         # 最终总结模型需要看到这个 Harness 事实。
         messages.append(
@@ -1124,6 +1399,13 @@ def run_agent(
         hook_registry=active_hook_registry,
         system_prompt=system_prompt,
     )
+
+    if goal_controller is not None and goal_controller.active_goal is not None:
+        goal_decision = goal_controller.return_control_for_limit(
+            "Harness 工具轮次已经耗尽；当前 Goal 尚未获得独立完成确认"
+        )
+        goal_boundary = render_goal_return_boundary(goal_decision)
+        final_answer = f"{final_answer}\n\n{goal_boundary}"
     # Finalization 模型响应没有被 generate_finalization_answer()
     # 直接追加到原始 messages。
     #
@@ -1140,12 +1422,16 @@ def run_agent(
 
     run_memory_extraction_safely(
         store=memory_store,
-        messages=finalization_memory_messages,
+        messages=exclude_goal_control_metadata_from_memory(finalization_memory_messages),
         extractor=memory_extractor,
         consolidator=memory_consolidator,
     )
 
+    if session is not None:
+        session.commit(finalization_memory_messages)
+
     return final_answer
+
 
 def run_scheduled_agent_turn(
     prompt: str,
@@ -1164,42 +1450,30 @@ def run_scheduled_agent_turn(
         cron_tool_adapter,
         CronToolAdapter,
     ):
-        raise TypeError(
-            "cron_tool_adapter 必须是 "
-            "CronToolAdapter"
-        )
+        raise TypeError("cron_tool_adapter 必须是 CronToolAdapter")
 
     # approval_callback=None：
     #
     # - read_file、list_files 等只读工具仍可执行；
     # - write_file、run_command 等需要 ASK 的工具被拒绝；
     # - 不允许后台线程与主线程同时竞争 input()。
-    scheduled_hook_registry = (
-        create_tool_hook_registry(
-            approval_callback=None,
-        )
+    scheduled_hook_registry = create_tool_hook_registry(
+        approval_callback=None,
     )
 
-    print(
-        "\n===== Cron 定时任务开始 ====="
-    )
+    print("\n===== Cron 定时任务开始 =====")
 
     answer = run_agent(
         prompt,
-        hook_registry=(
-            scheduled_hook_registry
-        ),
-        cron_tool_adapter=(
-            cron_tool_adapter
-        ),
+        hook_registry=(scheduled_hook_registry),
+        cron_tool_adapter=(cron_tool_adapter),
     )
 
-    print(
-        "\n===== Cron 定时任务结果 ====="
-    )
+    print("\n===== Cron 定时任务结果 =====")
     print(answer)
 
     return answer
+
 
 def create_default_cron_runtime(
     cron_tool_adapter: CronToolAdapter,
@@ -1215,25 +1489,18 @@ def create_default_cron_runtime(
         cron_tool_adapter,
         CronToolAdapter,
     ):
-        raise TypeError(
-            "cron_tool_adapter 必须是 "
-            "CronToolAdapter"
-        )
+        raise TypeError("cron_tool_adapter 必须是 CronToolAdapter")
 
     return CronRuntime(
-        scheduler=(
-            cron_tool_adapter.scheduler
-        ),
+        scheduler=(cron_tool_adapter.scheduler),
         scheduled_turn=(
-            lambda prompt:
-            run_scheduled_agent_turn(
+            lambda prompt: run_scheduled_agent_turn(
                 prompt,
-                cron_tool_adapter=(
-                    cron_tool_adapter
-                ),
+                cron_tool_adapter=(cron_tool_adapter),
             )
         ),
     )
+
 
 def read_multiline_query() -> str:
     """读取单行或多行任务，以单独一行 /run 作为提交标记。"""
@@ -1247,20 +1514,14 @@ def read_multiline_query() -> str:
         except EOFError:
             return "/exit"
 
-        normalized_line = (
-            line.strip()
-        )
+        normalized_line = line.strip()
 
         # 只有尚未输入任务正文时，
         # /exit 或 /quit 才作为 CLI 控制命令。
         #
         # 如果它们出现在多行任务正文中，
         # 则保留为普通用户内容。
-        if (
-            not lines
-            and normalized_line
-            in {"/exit", "/quit"}
-        ):
+        if not lines and normalized_line in {"/exit", "/quit"}:
             return normalized_line
 
         if line.strip() == "/run":
@@ -1281,15 +1542,16 @@ def main() -> None:
 
     print(" Coding Agent 已启动。")
 
-    cron_tool_adapter = (
-        create_default_cron_tool_adapter()
-    )
+    cron_tool_adapter = create_default_cron_tool_adapter()
     team_coordinator = create_default_team_coordinator()
-    cron_runtime = (
-        create_default_cron_runtime(
-            cron_tool_adapter
-        )
-    )
+    cron_runtime = create_default_cron_runtime(cron_tool_adapter)
+    # Session 是交互式 CLI 的一等状态：每一条普通用户消息都必须复用它，
+    # 不能只在 /goal 时才创建，否则 CLI 表面上持续运行，模型实际上每轮
+    # 都像第一次见到用户一样。
+    #
+    # Evaluator 仅在存在 active Goal 且 Agent 准备停止时使用；创建 Session
+    # 不会额外发起模型请求。
+    agent_session = create_default_agent_session()
 
     # Runtime 必须在等待用户输入前启动，
     # 这样 durable pending Job 可以在 CLI
@@ -1304,42 +1566,61 @@ def main() -> None:
                 "/exit",
                 "/quit",
             }:
-                print(
-                    "正在停止 Cron Runtime..."
-                )
+                print("正在停止 Cron Runtime...")
                 break
 
             if not query:
-                print(
-                    "任务不能为空，请重新输入"
-                )
+                print("任务不能为空，请重新输入")
                 continue
+
+            if query.startswith("/goal"):
+                goal_command = query.removeprefix("/goal").strip()
+
+                if goal_command in {"", "status"}:
+                    status = agent_session.goal_controller.status()
+                    print(render_goal_status(status))
+                    continue
+
+                if goal_command.lower() in {
+                    "clear",
+                    "cancel",
+                    "off",
+                    "reset",
+                    "stop",
+                }:
+                    decision = agent_session.goal_controller.cancel_goal(
+                        "用户通过 CLI 显式取消 Goal"
+                    )
+                    print(f"Goal 已取消：{decision.reason}")
+                    continue
+
+                agent_session.goal_controller.set_goal(goal_command)
+                status = agent_session.goal_controller.status()
+                print(render_goal_status(status))
+                # Goal 完成条件由 build_goal_aware_user_query() 作为 Harness
+                # 控制事实注入；这里不重复把条件写进普通用户消息，避免它被
+                # 长期 Memory Extractor 误判为可跨会话沉淀的偏好。
+                query = "请执行当前 active Goal，并在得到可核验的完成证据后再结束。"
 
             # 用户任务与 scheduled turn
             # 使用相同的 agent_lock。
-            final_answer = (
-                cron_runtime.run_user_turn(
-                    lambda prompt: run_agent(
-                        prompt,
-                        cron_tool_adapter=(
-                            cron_tool_adapter
-                        ),
-                        team_coordinator=team_coordinator,
-                    ),
-                    query,
-                )
+            # 默认参数在当前用户轮次绑定 session，避免下一轮 /goal 修改后
+            # 影响已经排队的 callback。
+            final_answer = cron_runtime.run_user_turn(
+                lambda prompt, active_session=agent_session: run_agent(
+                    prompt,
+                    cron_tool_adapter=(cron_tool_adapter),
+                    team_coordinator=team_coordinator,
+                    session=active_session,
+                ),
+                query,
             )
 
-            print(
-                "\n===== 最终答案 ====="
-            )
+            print("\n===== 最终答案 =====")
             print(final_answer)
 
     except KeyboardInterrupt:
-        print(
-            "\n收到中断信号，"
-            "正在停止 Cron Runtime..."
-        )
+        print("\n收到中断信号，正在停止 Cron Runtime...")
 
     finally:
         # 不能只依赖 daemon=True。
@@ -1350,6 +1631,7 @@ def main() -> None:
         team_coordinator.stop_all()
 
     print("Coding Agent 已退出。")
+
 
 if __name__ == "__main__":
     main()

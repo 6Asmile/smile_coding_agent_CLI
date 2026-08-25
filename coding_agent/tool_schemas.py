@@ -102,7 +102,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "write_file",
         "description": (
-            "在工作区中创建或覆盖一个 UTF-8 文本文件。这是有副作用的操作，执行前需要用户批准。"
+            "在工作区中创建或覆盖一个 UTF-8 文本文件。"
+            "必须同时提供非空 path 和完整 content；path 相对工作区根目录。"
+            "这是有副作用的操作，执行前需要用户批准。"
         ),
         "input_schema": {
             "type": "object",
@@ -110,10 +112,12 @@ TOOLS: list[dict[str, Any]] = [
                 "path": {
                     "type": "string",
                     "description": "相对于工作区根目录的文件路径。",
+                    "minLength": 1,
                 },
                 "content": {
                     "type": "string",
                     "description": "需要写入文件的完整文本内容。",
+                    "minLength": 1,
                 },
             },
             "required": ["path", "content"],
@@ -591,6 +595,41 @@ MCP_CONNECT_TOOL: dict[str, Any] = {
 TOOLS.append(MCP_CONNECT_TOOL)
 
 
+# S16：模型只能选择宿主预先注册的 Workflow，不能上传脚本或元数据。
+WORKFLOW_TOOL: dict[str, Any] = {
+    "name": "Workflow",
+    "description": (
+        "运行一个宿主预先注册的可信 Workflow。"
+        "适合步骤和输出结构已经明确的固定编排；"
+        "可使用已有 run_id 恢复失败运行。"
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "宿主 Workflow Registry 中的名称。",
+                "minLength": 1,
+                "maxLength": 64,
+            },
+            "args": {
+                "type": "object",
+                "description": "传给可信 Workflow 的 JSON 参数。",
+            },
+            "resume_from_run_id": {
+                "type": "string",
+                "description": "恢复既有运行时使用的 wf_... Run ID。",
+                "pattern": "^wf_[0-9a-f]{16}$",
+            },
+        },
+        "required": ["name"],
+        "additionalProperties": False,
+    },
+}
+
+TOOLS.append(WORKFLOW_TOOL)
+
+
 TEAM_SEND_MESSAGE_TOOL: dict[str, Any] = {
     "name": "send_message",
     "description": "向 Lead 或另一个已注册 Teammate 发送一条持久化团队消息。",
@@ -616,9 +655,7 @@ TEAM_SUBMIT_PLAN_TOOL: dict[str, Any] = {
     ),
     "input_schema": {
         "type": "object",
-        "properties": {
-            "plan": {"type": "string", "minLength": 1, "maxLength": 20000}
-        },
+        "properties": {"plan": {"type": "string", "minLength": 1, "maxLength": 20000}},
         "required": ["plan"],
         "additionalProperties": False,
     },

@@ -7,6 +7,10 @@ from enum import StrEnum
 from typing import Any
 
 from coding_agent.mcp_runtime.client import MCPClient
+from coding_agent.mcp_runtime.errors import (
+    MCPConnectionError,
+    MCPRuntimeError,
+)
 from coding_agent.mcp_runtime.models import MCPToolDefinition
 from coding_agent.mcp_runtime.pool import MCPToolPool
 
@@ -50,21 +54,54 @@ class MCPToolRegistry:
         self._factories[name] = factory
 
     def connect(self, name: str) -> str:
-        """连接 Server 并完成工具发现。"""
+        """连接 Server，并在提交状态前完成工具池校验。"""
 
+        # 重复连接采用幂等语义，不重新创建 Client。
         if name in self._clients:
             return f"MCP server {name!r} already connected"
+
         factory = self._factories.get(name)
+
         if factory is None:
             available = ", ".join(sorted(self._factories)) or "无"
-            return f"Unknown MCP server {name!r}. Available: {available}"
 
-        client = factory()
+            raise MCPConnectionError(f"Unknown MCP server {name!r}. Available: {available}")
+
+        try:
+            client = factory()
+
+            # Registry 中的名称必须和 Client 自己声明的名称一致，
+            # 否则权限策略和命名空间可能指向不同 Server。
+            if client.server_name != name:
+                raise MCPConnectionError(
+                    f"MCP Server 名称不一致：registry={name!r}，client={client.server_name!r}"
+                )
+
+            # 先构造候选状态，不立即修改真实 Registry。
+            candidate_clients = {
+                **self._clients,
+                name: client,
+            }
+
+            # 工具名称规范化碰撞等问题必须在连接成功前暴露。
+            MCPToolPool(candidate_clients)
+
+        except MCPRuntimeError:
+            # 已知 MCP 错误保留原始类型和错误信息。
+            raise
+        except Exception as error:
+            # 外部工厂的未知异常统一转换到 MCP 连接边界。
+            raise MCPConnectionError(
+                f"Failed to connect MCP server {name!r}: {type(error).__name__}: {error}"
+            ) from error
+
+        # 所有验证通过后，才原子提交连接状态。
         self._clients[name] = client
+
         tool_names = ", ".join(tool.name for tool in client.tools) or "无"
+
         return (
-            f"Connected to MCP server {name!r}. "
-            f"Discovered {len(client.tools)} tools: {tool_names}"
+            f"Connected to MCP server {name!r}. Discovered {len(client.tools)} tools: {tool_names}"
         )
 
     def assemble_tool_pool(self) -> MCPToolPool:

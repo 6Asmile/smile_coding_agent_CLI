@@ -26,7 +26,11 @@ from coding_agent.hooks import (
     ToolCallOutcome,
     create_default_hook_registry,
 )
-from coding_agent.mcp_runtime import MCPRuntimeError, MCPToolRegistry
+from coding_agent.mcp_runtime import (
+    MCPRuntimeError,
+    MCPToolPool,
+    MCPToolRegistry,
+)
 from coding_agent.permissions import (
     ApprovalCallback,
     PermissionHook,
@@ -36,6 +40,7 @@ from coding_agent.skills import SkillLoader
 from coding_agent.tasks.errors import TaskSystemError
 from coding_agent.tasks.service import TaskService
 from coding_agent.teams.errors import TeamError
+from coding_agent.workflows.errors import WorkflowError
 from coding_agent.workspace_tools import (
     MAX_READ_LINES,
     edit_file,
@@ -49,6 +54,7 @@ from coding_agent.workspace_tools import (
 
 if TYPE_CHECKING:
     from coding_agent.teams.coordinator import TeamCoordinator
+    from coding_agent.workflows.service import WorkflowService
 
 # Explorer 调查任务 → Explorer 最终调查报告。
 SubagentCallback = Callable[[str], str]
@@ -106,6 +112,9 @@ class ToolExecutionContext:
     # S14 MCP 外部工具注册表；连接和工具发现由 Harness 管理。
     mcp_registry: MCPToolRegistry | None = None
 
+    # S16 可信 Workflow Runtime 门面。
+    workflow_service: WorkflowService | None = None
+
 
 # 所有 Handler 使用统一签名：
 # 第一个参数是模型传入的工具参数；
@@ -130,9 +139,7 @@ def create_tool_hook_registry(
     permission_hook = PermissionHook(
         approval_callback=approval_callback,
         external_permission_resolver=(
-            mcp_registry.permission_for
-            if mcp_registry is not None
-            else None
+            mcp_registry.permission_for if mcp_registry is not None else None
         ),
     )
 
@@ -143,6 +150,36 @@ def create_tool_hook_registry(
         permission_hook.before_tool,
     )
 
+    return registry
+
+
+def ensure_permission_hook(
+    registry: HookRegistry,
+    *,
+    approval_callback: ApprovalCallback | None,
+    mcp_registry: MCPToolRegistry | None = None,
+) -> HookRegistry:
+    """保证扩展 Hook Registry 不能移除宿主权限边界。
+
+    调用方可以注入审计、追踪或业务 Hook，但 PermissionHook 属于
+    Harness 的系统安全链。已经安装时保持原顺序；缺失时追加一个
+    与当前 MCP Registry 绑定的权限 Hook。
+    """
+
+    permission_installed = any(
+        isinstance(getattr(handler, "__self__", None), PermissionHook)
+        for handler in registry.handlers_for(HookEvent.PRE_TOOL_USE)
+    )
+    if permission_installed:
+        return registry
+
+    permission_hook = PermissionHook(
+        approval_callback=approval_callback,
+        external_permission_resolver=(
+            mcp_registry.permission_for if mcp_registry is not None else None
+        ),
+    )
+    registry.register(HookEvent.PRE_TOOL_USE, permission_hook.before_tool)
     return registry
 
 
@@ -384,6 +421,7 @@ def _handle_run_command(
         False,
     )
 
+
 def _require_cron_tool_adapter(
     context: ToolExecutionContext,
 ) -> CronToolAdapter | None:
@@ -403,9 +441,7 @@ def _handle_schedule_cron(
 ) -> tuple[str, bool]:
     """创建未来任务计划。"""
 
-    adapter = _require_cron_tool_adapter(
-        context
-    )
+    adapter = _require_cron_tool_adapter(context)
 
     if adapter is None:
         return (
@@ -424,9 +460,7 @@ def _handle_list_crons(
 ) -> tuple[str, bool]:
     """列出当前可见的 Cron 计划。"""
 
-    adapter = _require_cron_tool_adapter(
-        context
-    )
+    adapter = _require_cron_tool_adapter(context)
 
     if adapter is None:
         return (
@@ -445,9 +479,7 @@ def _handle_cancel_cron(
 ) -> tuple[str, bool]:
     """取消指定 Cron 计划。"""
 
-    adapter = _require_cron_tool_adapter(
-        context
-    )
+    adapter = _require_cron_tool_adapter(context)
 
     if adapter is None:
         return (
@@ -458,6 +490,7 @@ def _handle_cancel_cron(
     result = adapter.cancel(tool_input)
 
     return result, False
+
 
 def _handle_update_plan(
     tool_input: dict[str, Any],
@@ -636,9 +669,7 @@ def _handle_spawn_teammate(
         task_id=tool_input.get("task_id"),
         require_plan=tool_input.get("require_plan", False),
     )
-    return "Teammate 已启动：\n" + json.dumps(
-        record.to_dict(), ensure_ascii=False, indent=2
-    ), False
+    return "Teammate 已启动：\n" + json.dumps(record.to_dict(), ensure_ascii=False, indent=2), False
 
 
 def _handle_list_teammates(
@@ -741,6 +772,17 @@ def _handle_connect_mcp(
     return context.mcp_registry.connect(tool_input["name"]), False
 
 
+def _handle_workflow(
+    tool_input: dict[str, Any],
+    context: ToolExecutionContext,
+) -> tuple[str, bool]:
+    """运行宿主注册的固定编排；模型不能传入脚本。"""
+
+    if context.workflow_service is None:
+        return "WorkflowService 尚未初始化", True
+    return context.workflow_service.call(tool_input)
+
+
 TOOL_HANDLERS: dict[str, ToolHandler] = {
     "list_files": _handle_list_files,
     "glob_files": _handle_glob_files,
@@ -769,6 +811,7 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "request_teammate_shutdown": _handle_request_teammate_shutdown,
     "create_worktree": _handle_create_worktree,
     "connect_mcp": _handle_connect_mcp,
+    "Workflow": _handle_workflow,
 }
 
 
@@ -787,24 +830,37 @@ def _dispatch_tool(
     workspace_root: Path | None = None,
     team_coordinator: TeamCoordinator | None = None,
     mcp_registry: MCPToolRegistry | None = None,
+    mcp_tool_pool: MCPToolPool | None = None,
+    workflow_service: WorkflowService | None = None,
 ) -> tuple[str, bool]:
     """调用已经通过 Hook 检查的真实工具 Handler。"""
 
     try:
         handler = TOOL_HANDLERS.get(tool_name)
 
+        # 主 Agent 会注入模型本轮实际看到的 MCPToolPool 快照。
+        # 兼容旧测试调用方时，才从 Registry 临时生成一次快照。
+        active_mcp_tool_pool = mcp_tool_pool
+        if active_mcp_tool_pool is None and mcp_registry is not None:
+            active_mcp_tool_pool = mcp_registry.assemble_tool_pool()
+
         if (
             handler is None
-            and mcp_registry is not None
-            and mcp_registry.assemble_tool_pool().contains(tool_name)
+            and active_mcp_tool_pool is not None
+            and active_mcp_tool_pool.contains(tool_name)
         ):
-            # MCP 工具不写入全局 TOOL_HANDLERS；它们由当前连接快照动态解析。
-            handler = (
-                lambda current_input, _context: mcp_registry.call_model_tool(
+            # Schema 与 Handler 都来自同一轮快照，避免执行阶段能力漂移。
+            def call_mcp_tool(
+                current_input: dict[str, Any],
+                _context: ToolExecutionContext,
+            ) -> tuple[str, bool]:
+                call_result = active_mcp_tool_pool.call_tool(
                     tool_name,
                     current_input,
                 )
-            )
+                return call_result.content, call_result.is_error
+
+            handler = call_mcp_tool
     except MCPRuntimeError as error:
         return str(error), True
 
@@ -823,6 +879,7 @@ def _dispatch_tool(
         workspace_root=workspace_root,
         team_coordinator=team_coordinator,
         mcp_registry=mcp_registry,
+        workflow_service=workflow_service,
     )
 
     try:
@@ -842,6 +899,8 @@ def _dispatch_tool(
     except TeamError as error:
         return str(error), True
     except MCPRuntimeError as error:
+        return str(error), True
+    except WorkflowError as error:
         return str(error), True
     except KeyError as error:
         return f"工具缺少必填参数：{error.args[0]}", True
@@ -867,6 +926,8 @@ def execute_tool_with_hooks(
     workspace_root: Path | None = None,
     team_coordinator: TeamCoordinator | None = None,
     mcp_registry: MCPToolRegistry | None = None,
+    mcp_tool_pool: MCPToolPool | None = None,
+    workflow_service: WorkflowService | None = None,
 ) -> tuple[str, bool]:
     """执行工具，并在工具生命周期前后触发 Hooks。"""
 
@@ -930,6 +991,8 @@ def execute_tool_with_hooks(
             workspace_root=workspace_root,
             team_coordinator=team_coordinator,
             mcp_registry=mcp_registry,
+            mcp_tool_pool=mcp_tool_pool,
+            workflow_service=workflow_service,
         )
 
     except Exception as error:
